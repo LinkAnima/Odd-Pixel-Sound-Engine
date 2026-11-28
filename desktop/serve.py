@@ -480,11 +480,51 @@ def selftest():
     say("selftest passed")
 
 
+PREFERRED_PORT = 52501  # the same address every launch, so the page's own settings (kept by the browser per address) stay
+
+
+def make_server(port):
+    """Listen on `port`, or on PREFERRED_PORT, or on any free port, in that order."""
+    for p in ([port] if port else []) + [PREFERRED_PORT, 0]:
+        try:
+            return ThreadingHTTPServer(("127.0.0.1", p), Handler)
+        except OSError:
+            continue
+
+
+def pid_alive(pid):
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k.WaitForSingleObject.restype = wintypes.DWORD
+        k.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        k.CloseHandle.argtypes = (wintypes.HANDLE,)
+        h = k.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not h:
+            return False
+        try:
+            return k.WaitForSingleObject(h, 0) == 0x102  # WAIT_TIMEOUT: still running
+        finally:
+            k.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def main():
     global WEB_ENGINE, PORT
     ap = argparse.ArgumentParser(description=APP)
-    ap.add_argument("--no-window", action="store_true", help="don't open a window (testing)")
+    ap.add_argument("--no-window", action="store_true", help="don't open a window (testing, or run by the Electron app)")
     ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--port-file", help="write the port here once the engine is ready (used by the Electron app)")
+    ap.add_argument("--parent-pid", type=int, help="quit when this process ends (the Electron app)")
     ap.add_argument("--selftest", action="store_true", help="render and export an example, then quit")
     a = ap.parse_args()
     if a.selftest:
@@ -496,7 +536,7 @@ def main():
             return
     log.info("%s %s starting (data: %s)", APP, VERSION, DATA)
     WEB_ENGINE = load_engine()
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    srv = make_server(a.port)
     srv.daemon_threads = True
     PORT = srv.server_address[1]
     with open(os.path.join(SUPPORT, "port"), "w", encoding="utf-8") as fh:
@@ -504,13 +544,24 @@ def main():
     url = "http://127.0.0.1:%d/" % PORT
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     log.info("serving %s", url)
+    if a.port_file:
+        tmp = a.port_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(str(PORT))
+        os.replace(tmp, a.port_file)
     if a.no_window:
-        print(url, flush=True)
+        if sys.stdout:
+            print(url, flush=True)
         try:
             while True:
-                time.sleep(3600)
+                time.sleep(1)
+                if a.parent_pid and not pid_alive(a.parent_pid):
+                    log.info("app closed, stopping")
+                    break
         except KeyboardInterrupt:
-            return
+            pass
+        srv.shutdown()
+        return
     proc = open_window(url)
     started = time.time()
     while True:  # quit when the window closes, or when no page has been heard from for a while

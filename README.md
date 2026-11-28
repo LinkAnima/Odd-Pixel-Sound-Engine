@@ -1,59 +1,69 @@
 # Odd Pixel Sound Engine
 
 A synth music engine for games and albums: every sound is synthesised, and every project starts from a clean slate.
-It runs two ways from the same code:
+The same interface and the same engine run in two places:
 
+- **Desktop app** (Windows, Mac, Linux): a normal app with its own window, menus and icon. The Python engine runs
+  natively, so it renders faster. Projects are saved as folders in *Documents / Odd Pixel Sound Engine*, and exports
+  (WAV or OGG, stems, MIDI, the Godot pack) go straight into those folders. Works offline.
 - **Web app** (`web/`): runs the Python engine in the browser with Pyodide. Upload `web/` to any static host
   (GitHub Pages, Netlify, Cloudflare Pages) and open `index.html`.
-- **Desktop app** (`desktop/`): runs the engine natively, so it renders faster. Projects are saved as folders in
-  *Documents / Odd Pixel Sound Engine*, and exports (WAV or OGG, stems, MIDI, Godot) go straight into those folders.
 
-## Getting the desktop app
+## Installing the desktop app
 
 Download it from the [Releases](../../releases) page:
 
 | System | File | First launch |
 |---|---|---|
-| Windows | `OddPixelSoundEngine-Windows.exe` | Windows may say it "protected your PC": click **More info › Run anyway**. |
-| Mac | `OddPixelSoundEngine-Mac.zip` | Unzip it and drag the app to Applications. The first time, right-click it › **Open** (or System Settings › Privacy & Security › **Open Anyway**). |
-| Linux | `OddPixelSoundEngine-Linux.tar.gz` | Unpack it, then run `./OddPixelSoundEngine`. |
+| Windows | `OddPixelSoundEngine-Windows-Setup.exe` | If Windows says it "protected your PC", click **More info › Run anyway**, then follow the installer. |
+| Mac (Apple silicon) | `OddPixelSoundEngine-Mac.dmg` | Open it and drag the app to Applications. The first time, macOS blocks it: open **System Settings › Privacy & Security** and click **Open Anyway**. |
+| Linux | `OddPixelSoundEngine-Linux.AppImage` or `.deb` | AppImage: make it executable (`chmod +x`) and run it. Debian/Ubuntu: `sudo apt install ./OddPixelSoundEngine-Linux.deb`. |
 
-These warnings appear because the app isn't code-signed yet (signing needs paid developer certificates).
-
-The app opens in its own window (using Edge or Chrome if installed; otherwise a tab in your browser) and closes
-when you close the window.
+These warnings appear because the app isn't code-signed with a paid developer certificate yet.
 
 ## Making a new release
 
-GitHub builds all three apps every time you push to `main` (see the **Actions** tab). To publish a release:
+GitHub builds and tests the apps every time you push to `main` (see the **Actions** tab). To publish a release:
 
 1. Go to **Releases › Draft a new release**.
 2. Under **Choose a tag**, type a new version such as `v6.0.1` and pick **Create new tag**.
-3. Click **Publish release**. About 10 minutes later, the three apps are attached to it.
+3. Click **Publish release**. About 15 minutes later, the installers are attached to it.
+
+Before each build is published, GitHub tests the engine on its own (render, then export WAV, OGG and MIDI) and the
+finished app (start it, render, check the fonts and the projects folder, take a screenshot) on every system.
 
 ## Running from source
 
 ```
 pip install -r desktop/requirements.txt
-python desktop/serve.py              # the desktop app
-python desktop/serve.py --selftest   # render and export an example, then quit
+pyinstaller --noconfirm desktop/engine.spec     # builds the engine into dist/engine
+cd electron && npm install && npm start         # runs the app
+npx electron-builder                            # builds the installer for this system into dist-app/
 ```
+
+`python desktop/serve.py` also runs the engine on its own and opens the interface in a browser window
+(`--selftest` renders and exports an example, then quits).
 
 ## Layout
 
 ```
-web/                 the web app (also what the desktop app shows)
-  engine/*.py.txt    the Python engine (stored as .txt so the web host serves them as text)
-  pyodide/           Python for the browser (not included in the desktop app)
-desktop/serve.py     desktop app: native engine, local server, app window
-desktop/worker_desktop.js   replaces web/worker.js in the desktop app
-desktop/OddPixelSoundEngine.spec   build recipe (PyInstaller)
-.github/workflows/build.yml        builds Windows, Mac and Linux apps on GitHub
+web/                     the interface and the engine (shared by the web app and the desktop app)
+  engine/*.py.txt        the Python engine (stored as .txt so a web host serves them as text)
+  fonts/                 bundled fonts, so the app looks the same offline
+  pyodide/               Python for the browser (not included in the desktop app)
+desktop/serve.py         the engine's local server: native engine, projects on disk, exports
+desktop/engine.spec      packs the engine with PyInstaller
+desktop/worker_desktop.js   replaces web/worker.js in the desktop app (calls the native engine)
+electron/                the desktop app: window, menus, installers (electron-builder settings in package.json)
+.github/workflows/build.yml   builds and tests the apps for Windows, Mac and Linux
 ```
 
 ## Third-party software
 
+- [Electron](https://www.electronjs.org) (MIT), which includes Chromium
 - [Pyodide](https://pyodide.org) 0.26.4 (MPL-2.0), stored base64-encoded in `web/pyodide/`
 - [NumPy](https://numpy.org) and [SciPy](https://scipy.org) (BSD-3-Clause)
 - [soundfile](https://github.com/bastibe/python-soundfile) (BSD-3-Clause), which includes
   [libsndfile](https://libsndfile.github.io/libsndfile/) (LGPL-2.1), used for OGG export in the desktop app
+- [Space Grotesk](https://github.com/floriankarsten/space-grotesk) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)
+  fonts (SIL Open Font License 1.1), from [Fontsource](https://fontsource.org)

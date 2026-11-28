@@ -1,0 +1,103 @@
+{
+  "name": "odd-pixel-sound-engine",
+  "productName": "Odd Pixel Sound Engine",
+  "version": "6.0.0",
+  "description": "Synth music engine for games and albums, by Odd Pixel",
+  "author": "Odd Pixel",
+  "homepage": "https://github.com/LinkAnima/Odd-Pixel-Sound-Engine",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --publish never"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "games.oddpixel.soundengine",
+    "productName": "Odd Pixel Sound Engine",
+    "copyright": "Odd Pixel",
+    "directories": {
+      "output": "../dist-app",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "loading.html",
+      "package.json",
+      "build/icon.png"
+    ],
+    "extraResources": [
+      {
+        "from": "../dist/engine",
+        "to": "engine"
+      }
+    ],
+    "asar": true,
+    "publish": null,
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Odd Pixel Sound Engine",
+      "artifactName": "OddPixelSoundEngine-Windows-Setup.${ext}"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "category": "public.app-category.music",
+      "icon": "build/icon.png",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "artifactName": "OddPixelSoundEngine-Mac.${ext}"
+    },
+    "dmg": {
+      "title": "Odd Pixel Sound Engine",
+      "artifactName": "OddPixelSoundEngine-Mac.${ext}"
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "Audio",
+      "icon": "build/icon.png",
+      "maintainer": "Odd Pixel",
+      "synopsis": "Synth music engine for games and albums",
+      "artifactName": "OddPixelSoundEngine-Linux.${ext}"
+    }
+  }
+}

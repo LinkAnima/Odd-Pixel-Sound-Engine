@@ -1,6 +1,9 @@
-# Builds the desktop app for Windows, Mac and Linux on GitHub's machines.
-#   Every push to main: builds and tests all three; download them from the run's page (Actions tab › the run › Artifacts).
-#   A tag like v6.0.0: also publishes them on the Releases page, for anyone to download.
+# Builds the desktop app (Electron + the native Python engine) for Windows, Mac and Linux on GitHub's machines,
+# and tests each one before it can be downloaded:
+#   1. the engine on its own: render an example, export it as WAV, OGG and MIDI
+#   2. the finished app: start it, wait for the engine, render, check fonts and the projects folder, take a screenshot
+# Every push to main: download the installers from the run's page (Actions tab › the run › Artifacts).
+# A tag like v6.0.0 (Releases › Draft a new release): also publishes them on the Releases page.
 name: Build desktop apps
 
 on:
@@ -23,6 +26,8 @@ jobs:
           - { os: macos-latest, label: Mac }
           - { os: ubuntu-latest, label: Linux }
     runs-on: ${{ matrix.os }}
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"  # no paid signing certificate yet: the Mac app is signed ad hoc
     steps:
       - uses: actions/checkout@v7
 
@@ -32,50 +37,105 @@ jobs:
           cache: pip
           cache-dependency-path: desktop/requirements.txt
 
-      - name: Install
-        run: pip install -r desktop/requirements.txt
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: electron/package-lock.json
 
-      - name: Build
-        run: pyinstaller --noconfirm desktop/OddPixelSoundEngine.spec
+      - name: Build the engine
+        run: |
+          pip install -r desktop/requirements.txt
+          pyinstaller --noconfirm desktop/engine.spec
 
-      - name: Test and package (Windows)
+      - name: Test the engine (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           OPS_DATA_DIR: ${{ runner.temp }}\ops-data
           OPS_SUPPORT_DIR: ${{ runner.temp }}\ops-support
         run: |
-          $p = Start-Process -FilePath "dist\Odd Pixel Sound Engine.exe" -ArgumentList "--selftest" -Wait -PassThru
+          $p = Start-Process -FilePath "dist\engine\engine.exe" -ArgumentList "--selftest" -Wait -PassThru
           Get-Content "$env:OPS_SUPPORT_DIR\logs\engine.log" -ErrorAction SilentlyContinue
           if ($p.ExitCode -ne 0) { exit 1 }
-          New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item "dist\Odd Pixel Sound Engine.exe" "out\OddPixelSoundEngine-Windows.exe"
 
-      - name: Test and package (Mac)
+      - name: Test the engine (Mac, Linux)
+        if: runner.os != 'Windows'
+        env:
+          OPS_DATA_DIR: ${{ runner.temp }}/ops-data
+          OPS_SUPPORT_DIR: ${{ runner.temp }}/ops-support
+        run: dist/engine/engine --selftest
+
+      - name: Build the app
+        working-directory: electron
+        run: |
+          npm ci
+          npx electron-builder --publish never
+
+      - name: Test the app (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          OPS_DATA_DIR: ${{ runner.temp }}\app-data
+          OPS_SUPPORT_DIR: ${{ runner.temp }}\app-support
+          OPS_SMOKE_OUT: ${{ runner.temp }}\smoke.json
+          OPS_SMOKE_SHOT: ${{ github.workspace }}\screenshot-Windows.png
+        run: |
+          $p = Start-Process -FilePath "dist-app\win-unpacked\Odd Pixel Sound Engine.exe" -ArgumentList "--smoke-test" -Wait -PassThru
+          Get-Content $env:OPS_SMOKE_OUT -ErrorAction SilentlyContinue
+          Get-Content "$env:OPS_SUPPORT_DIR\logs\engine.log" -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: Test the app (Mac)
         if: runner.os == 'macOS'
         env:
-          OPS_DATA_DIR: ${{ runner.temp }}/ops-data
-          OPS_SUPPORT_DIR: ${{ runner.temp }}/ops-support
+          OPS_DATA_DIR: ${{ runner.temp }}/app-data
+          OPS_SUPPORT_DIR: ${{ runner.temp }}/app-support
+          OPS_SMOKE_OUT: ${{ runner.temp }}/smoke.json
+          OPS_SMOKE_SHOT: ${{ github.workspace }}/screenshot-Mac.png
         run: |
-          "dist/Odd Pixel Sound Engine.app/Contents/MacOS/Odd Pixel Sound Engine" --selftest
-          mkdir -p out
-          ditto -c -k --sequesterRsrc --keepParent "dist/Odd Pixel Sound Engine.app" out/OddPixelSoundEngine-Mac.zip
+          code=0
+          "dist-app/mac-arm64/Odd Pixel Sound Engine.app/Contents/MacOS/Odd Pixel Sound Engine" --smoke-test || code=$?
+          cat "$OPS_SMOKE_OUT" || true
+          cat "$OPS_SUPPORT_DIR/logs/engine.log" || true
+          exit $code
 
-      - name: Test and package (Linux)
+      - name: Test the app (Linux)
         if: runner.os == 'Linux'
         env:
-          OPS_DATA_DIR: ${{ runner.temp }}/ops-data
-          OPS_SUPPORT_DIR: ${{ runner.temp }}/ops-support
+          OPS_DATA_DIR: ${{ runner.temp }}/app-data
+          OPS_SUPPORT_DIR: ${{ runner.temp }}/app-support
+          OPS_SMOKE_OUT: ${{ runner.temp }}/smoke.json
+          OPS_SMOKE_SHOT: ${{ github.workspace }}/screenshot-Linux.png
         run: |
-          dist/OddPixelSoundEngine --selftest
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb > /dev/null
+          code=0
+          xvfb-run -a -s "-screen 0 1600x1000x24" dist-app/linux-unpacked/odd-pixel-sound-engine --no-sandbox --smoke-test || code=$?
+          cat "$OPS_SMOKE_OUT" || true
+          cat "$OPS_SUPPORT_DIR/logs/engine.log" || true
+          exit $code
+
+      - name: Collect the installers
+        shell: bash
+        run: |
           mkdir -p out
-          tar -czf out/OddPixelSoundEngine-Linux.tar.gz -C dist OddPixelSoundEngine
+          for f in dist-app/OddPixelSoundEngine-*; do
+            case "$f" in *.blockmap|*.yml|*.yaml) ;; *) cp "$f" out/ ;; esac
+          done
+          ls -la out
 
       - uses: actions/upload-artifact@v7
         with:
           name: OddPixelSoundEngine-${{ matrix.label }}
           path: out/*
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: Screenshot-${{ matrix.label }}
+          path: screenshot-*.png
+          if-no-files-found: ignore
 
   release:
     needs: build
@@ -85,6 +145,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: out
+          pattern: OddPixelSoundEngine-*
           merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:

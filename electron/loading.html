@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Odd Pixel Sound Engine</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+<style>
+  html, body { margin: 0; height: 100%; background: #0E0E10; color: #F2F1EC; font: 15px/1.5 system-ui, sans-serif; -webkit-user-select: none; user-select: none; }
+  body { display: grid; place-items: center; }
+  .box { text-align: center; }
+  svg { width: 56px; height: 56px; }
+  p { margin: 18px 0 0; color: #A3A29C; }
+  .bar { width: 160px; height: 2px; margin: 14px auto 0; background: #2A2A2E; overflow: hidden; }
+  .bar i { display: block; width: 40%; height: 100%; background: #FF5A1F; animation: go 1.1s ease-in-out infinite; }
+  @keyframes go { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+  @media (prefers-reduced-motion: reduce) { .bar i { animation: none; width: 100%; } }
+</style>
+</head>
+<body>
+<div class="box">
+  <svg viewBox="0 0 128 128" aria-hidden="true"><path d="M0 28 H80 V48 H100 V128 H0 Z" fill="#F2F1EC"/><rect x="108" y="0" width="20" height="20" fill="#FF5A1F"/></svg>
+  <p>Starting the sound engine</p>
+  <div class="bar"><i></i></div>
+</div>
+</body>
+</html>

@@ -1,6 +1,9 @@
-build/
-dist/
-out/
+# build output (top level only: electron/build holds the app icons and must be kept)
+/build/
+/dist/
+/dist-app/
+/out/
+electron/node_modules/
 __pycache__/
 *.pyc
 .venv/
