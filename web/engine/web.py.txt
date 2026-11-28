@@ -526,6 +526,11 @@ def build(song, mode="loop", only=None, seed_offset=0, use_cache=True):
     return T, kw, bus_of
 
 
+# render() also writes a WAV file; keep it in the system's temp folder (there is no /tmp on Windows)
+import os as _os, tempfile as _tempfile
+_SCRATCH = _os.path.join(_tempfile.gettempdir(), "_oddpixel_render_%d.wav" % _os.getpid())
+
+
 def _render_T(T, kw, solo=None, stem_scale=None):
     st = getattr(T, "_st0", None)
     if st is None:
@@ -536,7 +541,7 @@ def _render_T(T, kw, solo=None, stem_scale=None):
     old = core.SOLO, core.STEM_SCALE
     core.SOLO, core.STEM_SCALE = solo, stem_scale
     try:
-        core.Track.render(T, "/tmp/_web_render.wav", **kw)
+        core.Track.render(T, _SCRATCH, **kw)
     finally:
         core.RENDER_TAPS.pop()
         core.SOLO, core.STEM_SCALE = old
@@ -1212,7 +1217,7 @@ def export(song_json, options_json):
         for cand in ("/engine/OddPixelMusic.gd", os.path.join(here, "OddPixelMusic.gd"),
                      os.path.join(getattr(sys, "_MEIPASS", here), "engine", "OddPixelMusic.gd")):
             if os.path.isfile(cand):
-                with open(cand) as fh:
+                with open(cand, encoding="utf-8") as fh:
                     z.writestr(f"{name}/godot/music/OddPixelMusic.gd", fh.read())
                 break
     z.writestr(f"{name}/report.json", json.dumps(report, indent=2))
