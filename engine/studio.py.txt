@@ -1,0 +1,513 @@
+"""Odd Pixel Sound Engine v6 — studio: production & delivery tools around the existing track functions.
+
+Nothing here changes how a track sounds unless you ask it to. Every tool works on the active project's tracks
+(projects/<name>/tracks/*.py, each with def track(path) -> seconds).
+
+  catalogue()                      the active project's tracks, by name
+  capture(fn)                      compose a track without rendering -> (Track, render kwargs, key info)
+  render(name, path)               plain render (identical to running the module)
+  stems(name, outdir)              one WAV per bus, same gain as the full mix (sum back to ~the mix)
+  layers(name, outdir)             adaptive-music layers (ambient / bass / rhythm / lead) for intensity mixing
+  midi(name, path)                 Standard MIDI File of every tagged note, one MIDI track per bus
+  lufs(L, R) / true_peak(L, R)     ITU-R BS.1770 loudness and 4x-oversampled true peak
+  analyze(path)                    loudness, peak, crest, stereo, band balance, loop-seam check -> dict
+  normalize(path, out, lufs=-16)   loudness-normalise with a true-peak safe limiter
+  encode(path, fmt)                ogg / mp3 / flac / opus via ffmpeg (ogg carries LOOPSTART/LOOPLENGTH tags)
+  picture(path, png)               waveform + spectrogram PNG
+  info(name)                       bpm, bars, key, loop length, buses, sections
+"""
+import os, sys, json, struct, subprocess
+import numpy as np
+from scipy.io import wavfile
+from scipy.signal import resample_poly
+import core
+
+# ------------------------------------------------------------------ catalogue (the active project's tracks)
+
+def _project():
+    import project
+    if project.CURRENT is None:
+        project.use(None)
+    return project.CURRENT
+
+
+def catalogue():
+    """{name: (module, track_fn)} for every track in the active project (projects/<name>/tracks/*.py)."""
+    return _project().tracks()
+
+
+def find(name):
+    cat = catalogue()
+    if name in cat:
+        return name, cat[name][1]
+    hits = [k for k in cat if name in k]
+    if not hits:
+        raise KeyError(f"no track matching {name!r} in project {_project().name!r}. Try: python3 ops.py list")
+    if len(hits) > 1:
+        print(f"[studio] {name!r} matches {hits}; using {hits[0]}", file=sys.stderr)
+    return hits[0], cat[hits[0]][1]
+
+
+# ------------------------------------------------------------------ capture (compose without rendering)
+
+def capture(fn):
+    """Run a track function but intercept Track.render. Returns (track, render_kwargs, keyinfo).
+    keyinfo = (root_midi, mode) of the first Key/Scale the track created (None if it made none)."""
+    import toolkit as _tk  # Key lives in toolkit
+    try:
+        import theory
+    except Exception:
+        theory = None
+    got, keys = [], []
+    real_render = core.Track.render
+    real_key = _tk.Key.__init__
+    real_scale = theory.Scale.__init__ if theory else None
+
+    def cap(self, path, **kw):
+        got.append((self, kw))
+        return self.n / core.SR
+
+    def key_init(self, root, mode):
+        keys.append((root, mode))
+        real_key(self, root, mode)
+
+    def scale_init(self, root, mode="minor"):
+        real_scale(self, root, mode)
+        keys.append((self.root, mode if isinstance(mode, str) else "custom"))
+
+    core.Track.render = cap
+    _tk.Key.__init__ = key_init
+    if theory:
+        theory.Scale.__init__ = scale_init
+    try:
+        fn("/dev/null")
+    finally:
+        core.Track.render = real_render
+        _tk.Key.__init__ = real_key
+        if theory:
+            theory.Scale.__init__ = real_scale
+    if not got:
+        raise RuntimeError("track function never called Track.render")
+    T, kw = got[-1]
+    return T, kw, (keys[0] if keys else None)
+
+
+def _render_T(T, kw, path, solo=None, stem_scale=None):
+    """Render a captured Track again, reproducibly (the reverb IR uses T.rng, so its state is restored)."""
+    state = getattr(T, "_rng_state0", None)
+    if state is None:
+        T._rng_state0 = state = T.rng.bit_generator.state
+    T.rng.bit_generator.state = state
+    old = core.SOLO, core.STEM_SCALE
+    core.SOLO, core.STEM_SCALE = solo, stem_scale
+    try:
+        return core.Track.render(T, path, **kw)
+    finally:
+        core.SOLO, core.STEM_SCALE = old
+
+
+def render(name, path):
+    _, fn = find(name)
+    return fn(path)
+
+
+def info(name):
+    nm, fn = find(name)
+    T, kw, key = capture(fn)
+    from theory import name as note_name
+    return {"name": nm, "bpm": T.bpm, "bars": T.bars, "seconds": round(T.n / core.SR, 3), "samples": T.n,
+            "beat_seconds": 60 / T.bpm, "bar_seconds": 240 / T.bpm,
+            "key": None if key is None else {"root_midi": int(key[0]), "root": note_name(int(key[0])),
+                                             "mode": key[1]},
+            "buses": sorted(T.buses), "sections": list(getattr(T, "sections", []))}
+
+
+# ------------------------------------------------------------------ stems & adaptive layers
+
+def stems(name, outdir, buses=None):
+    """Full mix + one WAV per bus. Stems use the mix's exact gain and skip the final soft clip, so they line
+    up sample-for-sample and sum back to (almost exactly) the full mix."""
+    nm, fn = find(name)
+    os.makedirs(outdir, exist_ok=True)
+    T, kw, _ = capture(fn)
+    _render_T(T, kw, f"{outdir}/{nm}__mix.wav")
+    scale = core.LAST_SCALE
+    out = []
+    for b in buses or sorted(T.buses):
+        p = f"{outdir}/{nm}__{b}.wav"
+        _render_T(T, kw, p, solo={b}, stem_scale=scale)
+        out.append(p)
+    return out
+
+
+LAYER_RULES = [  # (layer, substrings) — first match wins; unmatched buses go to 'harmony'
+    ("rhythm", ("drum", "break", "hat", "perc", "kick", "snare", "conga", "ride", "taiko", "shaker", "clap", "tick")),
+    ("bass", ("sub", "reese", "bass", "acid", "808", "wobble", "growl", "neuro", "rumble")),
+    ("lead", ("lead", "solo", "runs", "held", "hoover", "guitar", "violin", "vox", "vocal", "melody")),
+    ("fx", ("fx", "riser", "impact", "sweep", "noise")),
+]
+LAYER_ORDER = ["harmony", "bass", "rhythm", "lead", "fx"]
+# intensity -> which layers are audible (what the Godot player fades between)
+INTENSITY = {0: ["harmony"], 1: ["harmony", "bass"], 2: ["harmony", "bass", "rhythm", "fx"],
+             3: ["harmony", "bass", "rhythm", "fx", "lead"]}
+
+
+def classify(bus):
+    b = bus.lower()
+    for layer, subs in LAYER_RULES:
+        if any(s in b for s in subs):
+            return layer
+    return "harmony"
+
+
+def layers(name, outdir, rules=None):
+    """Render sample-aligned adaptive layers. Returns {layer: path} plus a manifest entry dict."""
+    nm, fn = find(name)
+    os.makedirs(outdir, exist_ok=True)
+    T, kw, key = capture(fn)
+    _render_T(T, kw, f"{outdir}/{nm}__full.wav")
+    scale = core.LAST_SCALE
+    groups = {}
+    for b in T.buses:
+        groups.setdefault((rules or classify)(b), set()).add(b)
+    files = {}
+    for layer in LAYER_ORDER:
+        if layer in groups:
+            p = f"{outdir}/{nm}__layer_{layer}.wav"
+            _render_T(T, kw, p, solo=groups[layer], stem_scale=scale)
+            files[layer] = os.path.basename(p)
+    entry = {"name": nm, "bpm": T.bpm, "bars": T.bars, "samples": T.n, "loop_seconds": T.n / core.SR,
+             "full": f"{nm}__full.wav", "layers": files, "intensity": INTENSITY,
+             "groups": {k: sorted(v) for k, v in groups.items()},
+             "key": None if key is None else [int(key[0]), key[1]],
+             "sections": list(getattr(T, "sections", []))}
+    with open(f"{outdir}/{nm}__layers.json", "w") as f:
+        json.dump(entry, f, indent=2)
+    return entry
+
+
+# ------------------------------------------------------------------ MIDI export
+
+def _vlq(n):
+    n = int(n)
+    out = [n & 0x7F]
+    n >>= 7
+    while n:
+        out.append(0x80 | (n & 0x7F))
+        n >>= 7
+    return bytes(reversed(out))
+
+
+def write_midi(path, notes, bpm, ppq=480, names=None):
+    """notes: [(track_name, start_step, len_steps, midi, velocity_0_1)] -> SMF type 1 (16th step = ppq/4)."""
+    by = {}
+    for tr, st, ln, m, v in notes:
+        by.setdefault(tr, []).append((st, ln, m, v))
+    tpq = ppq // 4
+    chunks = []
+    tempo = int(round(60_000_000 / bpm))
+    meta = b"\x00\xFF\x51\x03" + tempo.to_bytes(3, "big") + b"\x00\xFF\x58\x04\x04\x02\x18\x08" + b"\x00\xFF\x2F\x00"
+    chunks.append(b"MTrk" + struct.pack(">I", len(meta)) + meta)
+    for ch_i, (tr, evs) in enumerate(sorted(by.items())):
+        ch = ch_i % 16
+        if ch == 9:  # keep channel 10 free (GM drums)
+            ch = 15
+        peak = max(abs(v) for *_, v in evs) or 1.0
+        ev = []
+        for st, ln, m, v in evs:
+            m = int(round(m))
+            if not 0 <= m <= 127:
+                continue
+            vel = int(np.clip(round(30 + 97 * abs(v) / peak), 1, 127))
+            on = int(round(st * tpq))
+            off = on + max(int(round(ln * tpq)), 1)
+            ev.append((on, 1, 0x90 | ch, m, vel))
+            ev.append((off, 0, 0x80 | ch, m, 0))
+        ev.sort(key=lambda e: (e[0], e[1]))
+        data = b"\x00\xFF\x03" + _vlq(len(tr.encode())) + tr.encode()
+        t = 0
+        for at, _, st_, m, vel in ev:
+            data += _vlq(at - t) + bytes([st_, m, vel])
+            t = at
+        data += b"\x00\xFF\x2F\x00"
+        chunks.append(b"MTrk" + struct.pack(">I", len(data)) + data)
+    with open(path, "wb") as f:
+        f.write(b"MThd" + struct.pack(">IHHH", 6, 1, len(chunks), ppq) + b"".join(chunks))
+    return path
+
+
+# module-level note functions (K, notes_or_midi, length, ...) that are not Kit methods: tagged during MIDI export
+NOTE_FUNCS = [("expressive", "e_violin_note"), ("expressive", "e_guitar_note"), ("expressive", "synth_piano_note"),
+              ("toolkit", "piano"), ("toolkit", "rhodes"), ("toolkit", "funk_bass"), ("toolkit", "wah_chord"),
+              ("toolkit", "horn_stab"), ("toolkit", "vibes")]
+
+
+class _TagNoteFuncs:
+    """Temporarily wrap NOTE_FUNCS everywhere they were imported, so their notes reach core.NOTE_LOG."""
+
+    def __enter__(self):
+        import importlib
+        self.saved = []
+        for mn, fname in NOTE_FUNCS:
+            try:
+                orig = getattr(importlib.import_module(mn), fname)
+            except (ImportError, AttributeError):
+                continue
+
+            def w(K, notes, length, *a, _o=orig, **kw):
+                return core.tag(_o(K, notes, length, *a, **kw), notes, length)
+            for mod in list(sys.modules.values()):
+                if mod is not None and getattr(mod, fname, None) is orig:
+                    self.saved.append((mod, fname, orig))
+                    setattr(mod, fname, w)
+        return self
+
+    def __exit__(self, *exc):
+        for mod, fname, orig in self.saved:
+            setattr(mod, fname, orig)
+
+
+def midi(name, path):
+    """Export the melodic content of a track (Kit voices, expressive/jazz note functions and T.line parts)."""
+    nm, fn = find(name)
+    old = core.NOTE_LOG
+    core.NOTE_LOG = log = []
+    try:
+        with _TagNoteFuncs():
+            T, kw, _ = capture(fn)
+    finally:
+        core.NOTE_LOG = old
+    write_midi(path, log, T.bpm)
+    return path, len(log)
+
+
+# ------------------------------------------------------------------ loudness & analysis
+
+def _k_filter_response(freqs, sr=core.SR):
+    """Exact BS.1770 K-weighting (pre-filter shelf + RLB high-pass) at any sample rate (De Man's derivation)."""
+    z = np.exp(-1j * 2 * np.pi * np.asarray(freqs, float) / sr)
+    K = np.tan(np.pi * 1681.974450955533 / sr)
+    Vh, Vb, Q = 1.584864701130855, 1.258720930232562, 0.7071752369554196
+    a0 = 1 + K / Q + K * K
+    b = [(Vh + Vb * K / Q + K * K) / a0, 2 * (K * K - Vh) / a0, (Vh - Vb * K / Q + K * K) / a0]
+    a = [1, 2 * (K * K - 1) / a0, (1 - K / Q + K * K) / a0]
+    H = (b[0] + b[1] * z + b[2] * z * z) / (a[0] + a[1] * z + a[2] * z * z)
+    K = np.tan(np.pi * 38.13547087602444 / sr)
+    Q = 0.5003270373238773
+    a0 = 1 + K / Q + K * K
+    a = [1, 2 * (K * K - 1) / a0, (1 - K / Q + K * K) / a0]
+    H *= (1 - 2 * z + z * z) / (a[0] + a[1] * z + a[2] * z * z)
+    return H
+
+
+def _k_sos(sr=core.SR):
+    K = np.tan(np.pi * 1681.974450955533 / sr)
+    Vh, Vb, Q = 1.584864701130855, 1.258720930232562, 0.7071752369554196
+    a0 = 1 + K / Q + K * K
+    s1 = [(Vh + Vb * K / Q + K * K) / a0, 2 * (K * K - Vh) / a0, (Vh - Vb * K / Q + K * K) / a0,
+          1, 2 * (K * K - 1) / a0, (1 - K / Q + K * K) / a0]
+    K = np.tan(np.pi * 38.13547087602444 / sr)
+    Q = 0.5003270373238773
+    a0 = 1 + K / Q + K * K
+    s2 = [1, -2, 1, 1, 2 * (K * K - 1) / a0, (1 - K / Q + K * K) / a0]
+    return np.array([s1, s2])
+
+
+def _k_weight(x):
+    from scipy.signal import sosfilt
+    return sosfilt(_k_sos(), np.asarray(x, float))
+
+
+def lufs(L, R, momentary=False):
+    """Integrated loudness (BS.1770-4, gated). momentary=True returns the 400 ms block loudness array."""
+    kl, kr = _k_weight(L), _k_weight(R)
+    blk, hop = int(0.4 * core.SR), int(0.1 * core.SR)
+    if len(kl) < blk:
+        blk = hop = len(kl)
+    ms = np.array([(kl[i:i + blk] ** 2).mean() + (kr[i:i + blk] ** 2).mean()
+                   for i in range(0, len(kl) - blk + 1, hop)])
+    ld = -0.691 + 10 * np.log10(np.maximum(ms, 1e-12))
+    if momentary:
+        return ld
+    g = ms[ld > -70]
+    if not len(g):
+        return -np.inf
+    rel = -0.691 + 10 * np.log10(g.mean()) - 10
+    g2 = ms[(ld > -70) & (ld > rel)]
+    return float(-0.691 + 10 * np.log10(g2.mean())) if len(g2) else -np.inf
+
+
+def true_peak(L, R):
+    return float(20 * np.log10(max(np.abs(resample_poly(L, 4, 1)).max(), np.abs(resample_poly(R, 4, 1)).max(),
+                                   1e-12)))
+
+
+def read(path):
+    sr, x = wavfile.read(path)
+    integer = np.issubdtype(x.dtype, np.integer)
+    x = x.astype(float)
+    if integer:
+        x /= 32768.0
+    if x.ndim == 1:
+        x = np.stack([x, x], 1)
+    return sr, x[:, 0], x[:, 1]
+
+
+def write(path, L, R, sr=core.SR, bits=16):
+    y = np.stack([L, R], 1)
+    if bits == "float":
+        wavfile.write(path, sr, y.astype(np.float32))
+    else:
+        wavfile.write(path, sr, (np.clip(y, -1, 1) * 32767).astype(np.int16))
+    return path
+
+
+def seam(L, R, bpm=None):
+    """Loop-seam check: the jump from the last sample to the first vs. the track's typical sample step,
+    plus a spectral match of the 50 ms either side of the loop point. ok=True means the loop is clean."""
+    x = np.stack([L, R], 1)
+    jump = float(np.abs(x[0] - x[-1]).max())
+    typ = float(np.percentile(np.abs(np.diff(x, axis=0)), 99.5))
+    w = int(0.05 * core.SR)
+    a = np.abs(np.fft.rfft((L[-w:] + R[-w:]) * np.hanning(w)))
+    b = np.abs(np.fft.rfft((L[:w] + R[:w]) * np.hanning(w)))
+    spec = float(np.corrcoef(np.log1p(a), np.log1p(b))[0, 1]) if a.std() > 1e-12 and b.std() > 1e-12 else 1.0
+    faded = float(np.abs(x[-int(0.01 * core.SR):]).max()) < 1e-3  # ends in silence: a one-shot, not a loop
+    # click test: high-passed energy in a 2 ms window centred on the loop point vs. the same measure everywhere
+    # else (circularly). A real click stands out above every musical transient; a kick on beat 1 does not.
+    m = L + R
+    n = len(m)
+    hpm = np.fft.irfft(np.fft.rfft(m) * (np.fft.rfftfreq(n, 1 / core.SR) > 6000), n) ** 2
+    w2 = max(int(0.002 * core.SR), 2)
+    cs = np.concatenate([[0], np.cumsum(np.concatenate([hpm, hpm[:w2]]))])
+    e = cs[w2:w2 + n] - cs[:n]  # e[i] = energy of window starting at i
+    wrap_e = float(np.sum(hpm[-w2 // 2:]) + np.sum(hpm[:w2 - w2 // 2]))
+    floor = float(np.mean(e)) * 0.05 + 1e-12
+    if bpm:  # compare with the same point of every other bar (or beat, for very short loops)
+        unit = 240 / bpm * core.SR
+        if n / unit < 3:
+            unit = 60 / bpm * core.SR
+        pos = [int(round(k * unit)) for k in range(1, int(n // unit)) if int(round(k * unit)) < n]
+        ref = float(np.median([e[(p - w2 // 2) % n] for p in pos])) if pos else float(np.quantile(e, 0.999))
+        method = "bar-aligned"
+        limit = 3.0
+    else:  # no tempo given: the loop point must be no louder (in clicks) than the track's top transients
+        ref = float(np.quantile(e, 0.999))
+        method = "transient-quantile"
+        limit = 1.5
+    click_ratio = wrap_e / max(ref, floor)
+    # a note/drum that starts exactly on the loop point puts its energy AFTER the wrap; a click straddles it
+    pre, post = float(np.sum(hpm[-w2:])), float(np.sum(hpm[:w2]))
+    onset = post > 4 * pre
+    return {"jump": round(jump, 4), "typical_step_99_5": round(typ, 4), "spectral_match": round(spec, 3),
+            "click_ratio": round(click_ratio, 3), "method": method, "onset_at_loop_point": bool(onset),
+            "ok": bool(click_ratio <= limit) or onset or faded, "one_shot": faded}
+
+
+BANDS = [("sub", 20, 60), ("low", 60, 250), ("lowmid", 250, 800), ("mid", 800, 2500), ("high", 2500, 8000),
+         ("air", 8000, 20000)]
+
+
+def analyze(path, bpm=None):
+    """bpm (optional) makes the loop-seam check bar-aligned and much more sensitive."""
+    sr, L, R = read(path)
+    m = (L + R) / 2
+    s = (L - R) / 2
+    P = np.abs(np.fft.rfft(m)) ** 2
+    f = np.fft.rfftfreq(len(m), 1 / sr)
+    tot = P[(f >= 20)].sum() + 1e-20
+    bands = {nm: round(float(100 * P[(f >= a) & (f < b)].sum() / tot), 1) for nm, a, b in BANDS}
+    peak = 20 * np.log10(max(np.abs(L).max(), np.abs(R).max(), 1e-12))
+    rms = 20 * np.log10(np.sqrt(((L ** 2 + R ** 2) / 2).mean()) + 1e-12)
+    I = lufs(L, R)
+    mom = lufs(L, R, momentary=True)
+    corr = float(np.corrcoef(L, R)[0, 1]) if np.std(L) > 1e-9 and np.std(R) > 1e-9 else 1.0
+    st = np.convolve(mom, np.ones(30) / 30, "valid") if len(mom) > 30 else mom  # ~3 s short-term
+    st = st[(st > -70) & (st > I - 20)] if np.isfinite(I) else st[:0]  # EBU R128 LRA gating
+    return {"file": os.path.basename(path), "seconds": round(len(L) / sr, 3),
+            "lufs_integrated": round(I, 2), "true_peak_dbtp": round(true_peak(L, R), 2),
+            "sample_peak_db": round(peak, 2), "rms_db": round(rms, 2), "crest_db": round(peak - rms, 2),
+            "loudness_range_lu": round(float(np.percentile(st, 95) - np.percentile(st, 10)), 2) if len(st) else 0,
+            "plr_db": round(true_peak(L, R) - I, 2), "stereo_correlation": round(corr, 3),
+            "side_to_mid_db": round(20 * np.log10((np.sqrt((s ** 2).mean()) + 1e-12) /
+                                                  (np.sqrt((m ** 2).mean()) + 1e-12)), 2),
+            "band_energy_pct": bands, "dc_offset": round(float(m.mean()), 5), "seam": seam(L, R, bpm)}
+
+
+def normalize(path, out=None, target=-16.0, ceiling=-1.0, bits=16):
+    """Loudness-normalise to `target` LUFS (games ~ -16, streaming album ~ -14) with a loop-safe true-peak
+    limiter at `ceiling` dBTP. Returns (out_path, before, after)."""
+    import fx
+    sr, L, R = read(path)
+    before = lufs(L, R)
+    g = 10 ** ((target - before) / 20)
+    L, R = L * g, R * g
+    if true_peak(L, R) > ceiling:
+        L, R = fx.limiter(L, R, ceiling=ceiling - 0.3)
+    after = lufs(L, R)
+    write(out or path, L, R, sr, bits)
+    return out or path, round(before, 2), round(after, 2)
+
+
+# ------------------------------------------------------------------ encoding & pictures
+
+FORMATS = {"ogg": ["-c:a", "libvorbis", "-q:a", "7"], "mp3": ["-c:a", "libmp3lame", "-b:a", "320k"],
+           "flac": ["-c:a", "flac"], "opus": ["-c:a", "libopus", "-b:a", "192k"]}
+
+
+def encode(path, fmt="ogg", out=None, title=None, loop=True, album=None, artist="Odd Pixel"):
+    """Encode with ffmpeg. Loop tags (LOOPSTART=0, LOOPLENGTH=<samples>) are written for loopable formats;
+    Godot ignores tags, so set loop on the stream (the generated OddPixelMusic.gd does this)."""
+    out = out or os.path.splitext(path)[0] + "." + fmt
+    if album is None:
+        import project
+        album = project.CURRENT.name if project.CURRENT else ""
+    sr, L, R = read(path)
+    meta = ["-metadata", f"title={title or os.path.splitext(os.path.basename(path))[0]}",
+            "-metadata", f"album={album}", "-metadata", f"artist={artist}"]
+    if loop and fmt in ("ogg", "opus", "flac"):
+        meta += ["-metadata", "LOOPSTART=0", "-metadata", f"LOOPLENGTH={len(L)}"]
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", path] + FORMATS[fmt] + meta + [out]
+    subprocess.run(cmd, check=True)
+    return out
+
+
+def picture(path, png=None):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    sr, L, R = read(path)
+    m = (L + R) / 2
+    png = png or os.path.splitext(path)[0] + ".png"
+    fig, ax = plt.subplots(2, 1, figsize=(12, 5), facecolor="#0b0d12", gridspec_kw={"height_ratios": [1, 2]})
+    t = np.arange(len(m)) / sr
+    k = max(len(m) // 4000, 1)
+    ax[0].fill_between(t[::k], np.maximum.reduceat(np.abs(L), np.arange(0, len(L), k))[: len(t[::k])],
+                       -np.maximum.reduceat(np.abs(R), np.arange(0, len(R), k))[: len(t[::k])], color="#22d3ee",
+                       lw=0)
+    ax[1].specgram(m, NFFT=2048, Fs=sr, noverlap=1024, cmap="magma", vmin=-120)
+    ax[1].set_yscale("symlog", linthresh=200)
+    ax[1].set_ylim(30, 18000)
+    for a in ax:
+        a.set_facecolor("#0b0d12")
+        a.tick_params(colors="#9aa4b2", labelsize=7)
+        for sp in a.spines.values():
+            sp.set_color("#2a2f3a")
+    ax[0].set_xlim(0, t[-1])
+    ax[0].set_title(os.path.basename(path), color="#e6e9ef", fontsize=9, loc="left")
+    fig.tight_layout()
+    fig.savefig(png, dpi=110, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return png
+
+
+def report(paths, out_json=None, bpm=None):
+    rows = [analyze(p, bpm) for p in paths]
+    if out_json:
+        with open(out_json, "w") as f:
+            json.dump(rows, f, indent=2)
+    print(f"{'file':44s} {'LUFS':>6s} {'dBTP':>6s} {'crest':>6s} {'LRA':>5s} {'corr':>5s} {'seam':>5s}")
+    for r in rows:
+        print(f"{r['file'][:44]:44s} {r['lufs_integrated']:6.1f} {r['true_peak_dbtp']:6.1f} {r['crest_db']:6.1f} "
+              f"{r['loudness_range_lu']:5.1f} {r['stereo_correlation']:5.2f} {('end' if r['seam']['one_shot'] else 'ok') if r['seam']['ok'] else 'CLICK':>5s}")
+    return rows

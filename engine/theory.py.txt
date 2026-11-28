@@ -1,0 +1,520 @@
+"""Odd Pixel Sound Engine — music theory toolkit (v5).
+
+Scales & modes, note names, chord symbols, roman-numeral progressions, voice leading, arpeggiators,
+euclidean rhythms, groove templates, motif transforms and seeded melody / bassline generators.
+
+Note-tuple conventions match the engine:
+  phrase notes   (step, len, midi)                -> toolkit.phrase / K.<instrument>
+  line notes     (step, len, midi, accent, slide) -> T.line / mono_lead / reese_line / sub_line
+  drum patterns  'x..x..X.o...'                   -> toolkit.hits / toolkit.drum
+"""
+import re
+import numpy as np
+
+# ------------------------------------------------------------------ scales
+
+SCALES = {
+    "major": [0, 2, 4, 5, 7, 9, 11], "ionian": [0, 2, 4, 5, 7, 9, 11],
+    "minor": [0, 2, 3, 5, 7, 8, 10], "aeolian": [0, 2, 3, 5, 7, 8, 10],
+    "dorian": [0, 2, 3, 5, 7, 9, 10], "phrygian": [0, 1, 3, 5, 7, 8, 10],
+    "lydian": [0, 2, 4, 6, 7, 9, 11], "mixolydian": [0, 2, 4, 5, 7, 9, 10], "locrian": [0, 1, 3, 5, 6, 8, 10],
+    "harmonic": [0, 2, 3, 5, 7, 8, 11], "harmonic_minor": [0, 2, 3, 5, 7, 8, 11],
+    "melodic_minor": [0, 2, 3, 5, 7, 9, 11],
+    "phrygian_dominant": [0, 1, 4, 5, 7, 8, 10], "hungarian_minor": [0, 2, 3, 6, 7, 8, 11],
+    "double_harmonic": [0, 1, 4, 5, 7, 8, 11], "neapolitan_minor": [0, 1, 3, 5, 7, 8, 11],
+    "lydian_dominant": [0, 2, 4, 6, 7, 9, 10], "altered": [0, 1, 3, 4, 6, 8, 10],
+    "minor_pent": [0, 3, 5, 7, 10], "major_pent": [0, 2, 4, 7, 9], "blues": [0, 3, 5, 6, 7, 10],
+    "hirajoshi": [0, 2, 3, 7, 8], "in_sen": [0, 1, 5, 7, 10], "egyptian": [0, 2, 5, 7, 10],
+    "whole_tone": [0, 2, 4, 6, 8, 10], "diminished": [0, 2, 3, 5, 6, 8, 9, 11],
+    "chromatic": list(range(12)),
+}
+
+NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+_PC = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+
+
+def note(name):
+    """'F#3' -> 54, 'Bb' -> 70 (octave 4 by default), ints pass through."""
+    if isinstance(name, (int, np.integer, float)):
+        return int(name)
+    m = re.fullmatch(r"([A-Ga-g])([#b]*)(-?\d+)?", name.strip())
+    if not m:
+        raise ValueError(f"bad note name {name!r}")
+    pc = _PC[m.group(1).upper()] + m.group(2).count("#") - m.group(2).count("b")
+    octave = int(m.group(3)) if m.group(3) is not None else 4
+    return 12 * (octave + 1) + pc
+
+
+def name(midi):
+    midi = int(round(midi))
+    return f"{NOTE_NAMES[midi % 12]}{midi // 12 - 1}"
+
+
+class Scale:
+    """Drop-in superset of toolkit.Key: Scale(53, 'minor')(degree, octave) -> midi, .triad(d), plus more."""
+
+    def __init__(self, root, mode="minor"):
+        self.root = note(root)
+        self.mode = mode
+        self.sc = SCALES[mode] if isinstance(mode, str) else list(mode)
+
+    def __call__(self, d, octave=0):
+        o, i = divmod(int(d), len(self.sc))
+        return self.root + self.sc[i] + 12 * (o + octave)
+
+    def triad(self, d, octave=0, ext=()):
+        return [self(d + k, octave) for k in (0, 2, 4) + tuple(ext)]
+
+    def seventh(self, d, octave=0):
+        return self.triad(d, octave, (6,))
+
+    def ninth(self, d, octave=0):
+        return self.triad(d, octave, (6, 8))
+
+    def sus(self, d, octave=0, which=4):
+        return [self(d, octave), self(d + (3 if which == 4 else 1), octave), self(d + 4, octave)]
+
+    @property
+    def pcs(self):
+        return {(self.root + i) % 12 for i in self.sc}
+
+    def contains(self, midi):
+        return int(round(midi)) % 12 in self.pcs
+
+    def snap(self, midi):
+        """Nearest scale tone to any midi value."""
+        m = int(round(midi))
+        for k in range(12):
+            for c in (m - k, m + k):
+                if c % 12 in self.pcs:
+                    return c
+        return m
+
+    def degree_of(self, midi):
+        m = self.snap(midi)
+        rel = m - self.root
+        o, pc = divmod(rel, 12)
+        return self.sc.index(pc) + o * len(self.sc)
+
+    def chord(self, roman):
+        return roman_chord(roman, self)
+
+    def progression(self, romans, octave=0):
+        return [[m + 12 * octave for m in roman_chord(r, self)] for r in romans.split()] \
+            if isinstance(romans, str) else [[m + 12 * octave for m in roman_chord(r, self)] for r in romans]
+
+
+# ------------------------------------------------------------------ chords
+
+QUALITIES = {
+    "": [0, 4, 7], "maj": [0, 4, 7], "M": [0, 4, 7], "m": [0, 3, 7], "min": [0, 3, 7], "-": [0, 3, 7],
+    "dim": [0, 3, 6], "o": [0, 3, 6], "aug": [0, 4, 8], "+": [0, 4, 8], "5": [0, 7, 12],
+    "sus2": [0, 2, 7], "sus4": [0, 5, 7], "sus": [0, 5, 7],
+    "6": [0, 4, 7, 9], "m6": [0, 3, 7, 9], "7": [0, 4, 7, 10], "maj7": [0, 4, 7, 11], "M7": [0, 4, 7, 11],
+    "m7": [0, 3, 7, 10], "-7": [0, 3, 7, 10], "mMaj7": [0, 3, 7, 11], "m7b5": [0, 3, 6, 10], "ø": [0, 3, 6, 10],
+    "dim7": [0, 3, 6, 9], "o7": [0, 3, 6, 9], "7sus4": [0, 5, 7, 10],
+    "9": [0, 4, 7, 10, 14], "maj9": [0, 4, 7, 11, 14], "m9": [0, 3, 7, 10, 14], "add9": [0, 4, 7, 14],
+    "madd9": [0, 3, 7, 14], "11": [0, 4, 7, 10, 14, 17], "m11": [0, 3, 7, 10, 14, 17],
+    "13": [0, 4, 7, 10, 14, 21], "7b9": [0, 4, 7, 10, 13], "7#9": [0, 4, 7, 10, 15], "7#11": [0, 4, 7, 10, 18],
+}
+
+
+def chord(symbol, octave=4):
+    """'Am7' -> [57, 60, 64, 67]; 'F#m7b5/C' slash chords put the bass note below."""
+    s = symbol.strip()
+    bass = None
+    if "/" in s:
+        s, b = s.split("/")
+        bass = note(b + str(octave - 1))
+    m = re.fullmatch(r"([A-G][#b]?)(.*)", s)
+    if not m:
+        raise ValueError(f"bad chord {symbol!r}")
+    root = note(m.group(1) + str(octave))
+    q = m.group(2)
+    if q not in QUALITIES:
+        raise ValueError(f"unknown chord quality {q!r} in {symbol!r}")
+    notes = [root + i for i in QUALITIES[q]]
+    if bass is not None:
+        while bass >= notes[0]:
+            bass -= 12
+        notes = [bass] + notes
+    return notes
+
+
+_ROMAN = {"i": 0, "ii": 1, "iii": 2, "iv": 3, "v": 4, "vi": 5, "vii": 6}
+
+
+def roman_chord(r, key):
+    """Roman numerals relative to a Scale: case = quality (I major, i minor), accidentals (bVI, #iv),
+    suffixes (7, maj7, m7, dim, o, +, sus4, 9, add9 ...). Diatonic numerals without an explicit case
+    mismatch use the written quality."""
+    m = re.fullmatch(r"([b#]?)([ivIV]+)(.*)", r.strip())
+    if not m:
+        raise ValueError(f"bad roman numeral {r!r}")
+    acc, num, suf = m.groups()
+    deg = _ROMAN[num.lower()]
+    major_scale = [0, 2, 4, 5, 7, 9, 11]
+    root = key.root + major_scale[deg] + (-1 if acc == "b" else 1 if acc == "#" else 0)
+    if not acc:  # diatonic numeral: take the scale's own root for that degree
+        root = key(deg) if len(key.sc) == 7 else root
+    upper = num.isupper()
+    if suf in ("dim", "o", "ø", "m7b5", "dim7", "o7", "+", "aug", "sus2", "sus4", "sus", "5"):
+        q = suf
+    elif suf in ("7", "9", "11", "13"):
+        q = suf if upper else "m" + suf
+    elif suf.startswith("maj") or suf.startswith("add") or suf.startswith("M"):
+        q = suf if upper else ("m" + suf if suf.startswith("add") else "mMaj7")
+    else:
+        q = ("" if upper else "m") + suf
+    return [root + i for i in QUALITIES.get(q, QUALITIES["" if upper else "m"])]
+
+
+PROGRESSIONS = {  # a library of named progressions
+    "epic": "i VI III VII", "andalusian": "i VII VI V", "aeolian_climb": "i VI VII i",
+    "dark_drive": "i i VI VII", "phrygian_menace": "i bII i bVII", "requiem": "i iv VI V",
+    "trance_anthem": "vi IV I V", "synthwave": "i VI III VII", "dnb_roller": "i VII VI VII",
+    "heroic": "I V vi IV", "minor_plagal": "i iv i iv", "chromatic_doom": "i bII bIII bII",
+    "dorian_funk": "i7 IV7 i7 IV7", "jazz_251": "ii7 V7 Imaj7 Imaj7", "minor_251": "iiø V7 i7 i7",
+    "neo_soul": "Imaj7 iii7 vi7 IV9", "outrun": "i bVI bIII bVII", "hardstyle": "i VI VII v",
+}
+
+
+def progression(name_or_romans, key, octave=0):
+    p = PROGRESSIONS.get(name_or_romans, name_or_romans)
+    return key.progression(p, octave)
+
+
+def invert(ch, n=1):
+    ch = sorted(ch)
+    for _ in range(n % max(len(ch), 1)):
+        ch = ch[1:] + [ch[0] + 12]
+    return ch
+
+
+def voice_lead(chords, center=62, spread=(52, 79)):
+    """Re-voice each chord (any inversion / octave) to move as little as possible from the previous one."""
+    out, prev = [], None
+    for ch in chords:
+        pcs = [m % 12 for m in ch]
+        cands = []
+        for base in range(spread[0] - 12, spread[1]):
+            if base % 12 != pcs[0]:
+                continue
+            for inv in range(len(ch)):
+                v = invert([base + (m - ch[0]) for m in ch], inv)
+                if spread[0] <= min(v) and max(v) <= spread[1]:
+                    cands.append(v)
+        if not cands:
+            out.append(ch)
+            continue
+        if prev is None:
+            best = min(cands, key=lambda v: abs(np.mean(v) - center))
+        else:
+            best = min(cands, key=lambda v: sum(min(abs(a - b) for b in prev) for a in v) + 0.1 * abs(np.mean(v) - center))
+        out.append(sorted(best))
+        prev = best
+    return out
+
+
+# ------------------------------------------------------------------ rhythm
+
+def euclid(k, n=16, rotate=0, accent="x"):
+    """Bjorklund / euclidean rhythm as a pattern string usable with toolkit.drum: euclid(3, 8) -> 'x..x..x.'."""
+    if k <= 0:
+        return "." * n
+    pat = [(i * k) % n < k for i in range(n)]
+    pat = pat[-rotate % n:] + pat[:-rotate % n] if rotate else pat
+    return "".join(accent if p else "." for p in pat)
+
+
+def steps_of(pattern):
+    return [i for i, c in enumerate(pattern.replace(" ", "")) if c not in ". "]
+
+
+def combine(*patterns):
+    """Overlay patterns, strongest char wins (X > x > o > .)."""
+    rank = {".": 0, "o": 1, "x": 2, "X": 3}
+    L = max(len(p) for p in patterns)
+    out = []
+    for i in range(L):
+        best = "."
+        for p in patterns:
+            c = p[i % len(p)]
+            if rank.get(c, 2) > rank[best]:
+                best = c if c in rank else "x"
+        out.append(best)
+    return "".join(out)
+
+
+def mutate(pattern, rng, amount=0.15, ghost="o"):
+    """Seeded variation: add ghost notes / drop weak hits."""
+    out = []
+    for c in pattern:
+        r = rng.random()
+        if c == "." and r < amount * 0.6:
+            out.append(ghost)
+        elif c == "o" and r < amount:
+            out.append(".")
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+GROOVES = {  # per-16th timing offsets in steps (positive = late) and velocity multipliers
+    "straight": ([0] * 16, [1] * 16),
+    "mpc56": ([0, .12] * 8, [1, .85] * 8),
+    "mpc62": ([0, .24] * 8, [1, .8] * 8),
+    "shuffle": ([0, .33] * 8, [1, .75] * 8),
+    "dilla": ([0, .18, -.04, .22, 0, .15, -.03, .25] * 2, [1, .7, .85, .75] * 4),
+    "dnb_push": ([0, 0, -.03, 0, .02, 0, -.03, 0] * 2, [1, .8, .9, .8] * 4),
+    "laidback": ([.05, .1, .05, .12] * 4, [1, .8, .9, .75] * 4),
+}
+
+
+def groove(step, vel=1.0, template="mpc56"):
+    """Return (new_step, new_vel) for a 16th-grid step under a groove template."""
+    offs, vels = GROOVES[template]
+    i = int(round(step)) % 16
+    if abs(step - round(step)) > 1e-6:
+        return step, vel
+    return step + offs[i], vel * vels[i]
+
+
+def apply_groove(notes, template="mpc56"):
+    out = []
+    for nt in notes:
+        st, v = groove(nt[0], nt[3] if len(nt) > 3 else 1.0, template)
+        out.append((st,) + tuple(nt[1:3]) + ((v,) + tuple(nt[4:]) if len(nt) > 3 else ()))
+    return out
+
+
+# ------------------------------------------------------------------ arpeggiator
+
+def arpeggiate(chord_notes, start, length, rate=1, mode="up", octaves=1, gate=0.8, rng=None, accent_every=4,
+               line=False):
+    """Arpeggiate a chord from step `start` for `length` steps, one note every `rate` steps.
+    mode: up | down | updown | downup | random | converge | diverge | pinky | thumb | chord
+    Returns phrase tuples (step, len, midi) or, with line=True, line tuples (step, len, midi, accent, slide)."""
+    base = sorted(chord_notes)
+    pool = [m + 12 * o for o in range(octaves) for m in base]
+    if mode == "down":
+        seq = pool[::-1]
+    elif mode == "updown":
+        seq = pool + pool[-2:0:-1]
+    elif mode == "downup":
+        seq = pool[::-1] + pool[1:-1]
+    elif mode == "converge":
+        seq = [pool[i // 2] if i % 2 == 0 else pool[-1 - i // 2] for i in range(len(pool))]
+    elif mode == "diverge":
+        mid = len(pool) // 2
+        seq = [pool[mid + (i + 1) // 2 * (1 if i % 2 else -1)] for i in range(len(pool)) if 0 <= mid + (i + 1) // 2 * (1 if i % 2 else -1) < len(pool)]
+    elif mode == "pinky":
+        top = pool[-1]
+        seq = [x for m in pool[:-1] for x in (m, top)]
+    elif mode == "thumb":
+        bot = pool[0]
+        seq = [x for m in pool[1:] for x in (bot, m)]
+    else:
+        seq = pool
+    rng = rng or np.random.default_rng(0)
+    out = []
+    k = 0
+    st = start
+    while st < start + length - 1e-9:
+        if mode == "chord":
+            for m in base:
+                out.append((st, rate * gate, m) if not line else (st, rate * gate, m, 1.0, 0))
+        else:
+            m = int(rng.choice(pool)) if mode == "random" else seq[k % len(seq)]
+            if line:
+                out.append((st, rate * gate, m, 1.0 if k % accent_every == 0 else 0.6, 0))
+            else:
+                out.append((st, rate * gate, m))
+        k += 1
+        st += rate
+    return out
+
+
+# ------------------------------------------------------------------ motifs
+
+def transpose(notes, semis):
+    return [(n[0], n[1], n[2] + semis) + tuple(n[3:]) for n in notes]
+
+
+def transpose_diatonic(notes, key, degrees):
+    return [(n[0], n[1], key(key.degree_of(n[2]) + degrees)) + tuple(n[3:]) for n in notes]
+
+
+def invert_motif(notes, axis=None):
+    axis = notes[0][2] if axis is None else axis
+    return [(n[0], n[1], 2 * axis - n[2]) + tuple(n[3:]) for n in notes]
+
+
+def retrograde(notes):
+    end = max(n[0] + n[1] for n in notes)
+    return sorted([(end - n[0] - n[1], n[1], n[2]) + tuple(n[3:]) for n in notes])
+
+
+def stretch(notes, factor):
+    return [(n[0] * factor, n[1] * factor, n[2]) + tuple(n[3:]) for n in notes]
+
+
+def shift(notes, steps):
+    return [(n[0] + steps, n[1], n[2]) + tuple(n[3:]) for n in notes]
+
+
+def sequence_motif(notes, key, steps_apart, degree_moves):
+    """Repeat a motif, each copy shifted in time and moved diatonically (classic rising/falling sequence)."""
+    out = []
+    for i, dm in enumerate(degree_moves):
+        out += shift(transpose_diatonic(notes, key, dm), i * steps_apart)
+    return out
+
+
+def to_line(notes, accent=1.0, legato=False):
+    """phrase tuples -> line tuples (adds accent and optional slide on overlapping/contiguous notes)."""
+    out = []
+    prev_end = None
+    for st, ln, m in sorted(notes):
+        sl = 1 if (legato and prev_end is not None and abs(prev_end - st) < 1e-6) else 0
+        out.append((st, ln, m, accent, sl))
+        prev_end = st + ln
+    return out
+
+
+# ------------------------------------------------------------------ generators
+
+RHYTHMS = {  # one-bar rhythm cells (step, len) for melody generation
+    "driving": [(0, 2), (2, 2), (4, 1), (5, 1), (6, 2), (8, 3), (11, 1), (12, 2), (14, 2)],
+    "anthem": [(0, 4), (4, 2), (6, 2), (8, 6), (14, 2)],
+    "syncopated": [(0, 3), (3, 3), (6, 2), (8, 3), (11, 3), (14, 2)],
+    "sparse": [(0, 6), (6, 2), (8, 8)],
+    "runs": [(i, 1) for i in range(16)],
+    "trance": [(0, 1), (2, 1), (3, 1), (5, 1), (6, 1), (8, 1), (10, 1), (11, 1), (13, 1), (14, 2)],
+    "triplet_feel": [(0, 2), (3, 2), (6, 2), (8, 2), (11, 2), (14, 2)],
+}
+
+
+def melody(key, chords, bars, rng=None, rhythm="driving", start_bar=0, octave=1, chord_tone_bias=0.7,
+           leap_prob=0.15, rest_prob=0.08, motif_bars=2, variation=0.3, bars_per_chord=2, contour="arch"):
+    """Seeded melody generator: motif-based (an N-bar motif is stated, then varied), chord tones on strong
+    beats, stepwise motion otherwise, occasional leaps, phrase-ending resolution to a chord tone.
+    chords: list of midi chords (one per `bars_per_chord` bars). Returns phrase tuples."""
+    rng = rng or np.random.default_rng(1)
+    cells = RHYTHMS.get(rhythm, rhythm)
+    lo, hi = key(0, octave) - 3, key(0, octave) + 17
+    deg = key.degree_of(key(0, octave) + 7)
+
+    def chord_at(bar):
+        return chords[(bar // bars_per_chord) % len(chords)]
+
+    def make_bar(bar, d, pos_in_phrase):
+        notes = []
+        for st, ln in cells:
+            if rng.random() < rest_prob and st not in (0, 8):
+                continue
+            ch = chord_at(bar)
+            strong = st % 4 == 0
+            if strong and rng.random() < chord_tone_bias:
+                cands = [m for m in range(lo, hi + 1) if m % 12 in {c % 12 for c in ch}]
+                target = key(d)
+                m = min(cands, key=lambda c: abs(c - target)) if cands else key(d)
+                d = key.degree_of(m)
+            else:
+                if rng.random() < leap_prob:
+                    d += int(rng.choice([-4, -3, 3, 4]))
+                else:
+                    d += int(rng.choice([-1, 1, -1, 1, 0, 2, -2]))
+                if contour == "arch":
+                    pull = 1 if pos_in_phrase < 0.5 else -1
+                    if rng.random() < 0.25:
+                        d += pull
+                m = key(d)
+            while m < lo:
+                d += len(key.sc)
+                m = key(d)
+            while m > hi:
+                d -= len(key.sc)
+                m = key(d)
+            notes.append(((bar - start_bar) * 16 + st, ln, m))
+        return notes, d
+
+    motif, d = [], deg
+    for b in range(motif_bars):
+        nb, d = make_bar(start_bar + b, d, b / max(bars, 1))
+        motif += nb
+    out = list(motif)
+    for b0 in range(motif_bars, bars, motif_bars):
+        rep = []
+        for st, ln, m in motif:
+            if rng.random() < variation:
+                m = key(key.degree_of(m) + int(rng.choice([-2, -1, 1, 2])))
+            bar = start_bar + b0 + int(st // 16)
+            ch = chord_at(bar)
+            if st % 16 == 0 and m % 12 not in {c % 12 for c in ch}:  # re-harmonise downbeats
+                cands = [c2 for c2 in range(lo, hi + 1) if c2 % 12 in {c % 12 for c in ch}]
+                m = min(cands, key=lambda c2: abs(c2 - m)) if cands else m
+            rep.append((b0 * 16 + st, ln, m))
+        out += [r for r in rep if r[0] < bars * 16]
+    # resolve last note of the phrase to the root of the last chord, held
+    if out:
+        st, ln, m = out[-1]
+        ch = chord_at(start_bar + bars - 1)
+        r = min([c + 12 * o for c in ch for o in range(-2, 3)], key=lambda c: abs(c - m))
+        out[-1] = (st, max(ln, bars * 16 - st), r)
+    return [(st + start_bar * 16, ln, m) for st, ln, m in out]
+
+
+BASS_STYLES = {
+    # (step, len, interval-from-root, accent, slide) per bar
+    "rolling": [(0, 3, 0, 1, 0), (3, 1, 12, .5, 0), (4, 2, 0, .8, 0), (6, 2, 3, .6, 1), (10, 3, 0, 1, 0),
+                (13, 3, 7, .7, 1)],
+    "offbeat": [(2, 1.5, 0, 1, 0), (6, 1.5, 0, 1, 0), (10, 1.5, 0, 1, 0), (14, 1.5, 0, 1, 0)],
+    "sixteenths": [(i, 0.8, 12 if i % 4 == 2 else 0, 1 if i % 4 == 0 else .55, 0) for i in range(16)],
+    "acid": [(0, .6, 0, 1, 0), (1, .6, 0, .3, 0), (2, 1.05, 12, .6, 1), (3, .6, 0, .3, 0), (4, .6, 1, 1, 0),
+             (6, .6, 0, .5, 0), (7, 1.05, 13, .9, 1), (9, .6, 3, .7, 0), (11, 1.05, 1, 1, 1), (13, .6, 12, .6, 0),
+             (14, 1.05, 10, .9, 1)],
+    "reese_hold": [(0, 8, 0, 1, 0), (8, 6, 0, 1, 0), (14, 2, 3, .8, 1)],
+    "808_slide": [(0, 6, 0, 1, 0), (7, 2, 0, .8, 0), (10, 3, 7, .9, 1), (13, 3, 0, .8, 1)],
+    "gallop": [(0, 1, 0, 1, 0), (1, 1, 0, .6, 0), (2, 2, 0, .8, 0), (4, 1, 0, 1, 0), (5, 1, 0, .6, 0),
+               (6, 2, 0, .8, 0), (8, 1, 0, 1, 0), (9, 1, 0, .6, 0), (10, 2, 0, .8, 0), (12, 1, 0, 1, 0),
+               (13, 1, 0, .6, 0), (14, 2, 7, .8, 0)],
+    "walking": [(0, 4, 0, 1, 0), (4, 4, 4, .8, 0), (8, 4, 7, .9, 0), (12, 4, 11, .8, 0)],
+    "synthwave": [(i * 2, 1.6, 0 if i % 4 != 3 else 12, 1 if i % 2 == 0 else .7, 0) for i in range(8)],
+    "dubstep": [(0, 4, 0, 1, 0), (6, 2, 0, .8, 0), (8, 6, -2, 1, 1), (14, 2, 0, .9, 1)],
+}
+
+
+def bassline(key, roots, bars, style="rolling", octave=-3, start_bar=0, bars_per_chord=2, rng=None, fill_prob=0.0):
+    """Generate a line-tuple bassline following chord roots (midi or scale degrees)."""
+    rng = rng or np.random.default_rng(2)
+    pat = BASS_STYLES[style]
+    out = []
+    for b in range(bars):
+        r = roots[(b // bars_per_chord) % len(roots)]
+        r = key(r, octave) if isinstance(r, (int, np.integer)) and r < 24 else r
+        for st, ln, iv, ac, sl in pat:
+            m = r + iv
+            if fill_prob and rng.random() < fill_prob:
+                m = r + int(rng.choice([0, 7, 12, 10, 3]))
+            out.append(((start_bar + b) * 16 + st, ln, m, ac, sl))
+    return out
+
+
+def chord_rhythm(chords, bars, rhythm=((0, 3), (6, 2), (10, 3)), start_bar=0, bars_per_chord=2):
+    """Stab/comp rhythm: returns (step, len, [midi...]) per hit."""
+    out = []
+    for b in range(bars):
+        ch = chords[(b // bars_per_chord) % len(chords)]
+        for st, ln in rhythm:
+            out.append(((start_bar + b) * 16 + st, ln, ch))
+    return out
+
+
+def pcs_fn_from(chords, bars_per_chord=2, key=None):
+    """Make a pcs_fn(step) for expressive_lead's duet harmony: scale pcs plus current chord tones."""
+    def f(step):
+        ch = chords[int(step // (16 * bars_per_chord)) % len(chords)]
+        s = {c % 12 for c in ch}
+        return (key.pcs | s) if key is not None else s
+    return f

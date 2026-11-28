@@ -1,0 +1,300 @@
+extends Node
+## OddPixelMusic — adaptive music player for tracks exported by the Odd Pixel Sound Engine (godot.py).
+##
+## Setup: copy the exported `music/` folder into your project (res://music/), add this script as an
+## Autoload named "OddPixelMusic". Needs Godot 4.3+ (AudioStreamSynchronized keeps layers sample-locked).
+##
+##   OddPixelMusic.play("my_track")                   # start (or bar-synced crossfade to) a track
+##   OddPixelMusic.play_with_intro("my_track", "riser") # a cue first, track lands when the cue ends
+##   OddPixelMusic.set_intensity(1.0)                 # 0 ambient .. 3 full (fades layers in/out)
+##   OddPixelMusic.cue("my_cue")                      # project cue, quantised to the next beat/bar
+##   OddPixelMusic.sfx("laser_shot", 0.05)            # a project sound effect, with slight random pitch
+##   OddPixelMusic.muffle(0.8)                        # low-pass the music (pause menu, underwater, damage)
+##   OddPixelMusic.duck(-8.0, 1.5)                    # dip the music for 1.5 s (announcer line)
+##   OddPixelMusic.beat.connect(_on_beat)             # pulse your HUD in time with the music
+##
+## Signals: beat(index), bar(index), section_changed(name), track_changed(name)
+
+signal beat(index: int)
+signal bar(index: int)
+signal section_changed(section_name: String)
+signal track_changed(track_name: String)
+
+@export var manifest_path := "res://music/oddpixel_music.json"
+@export var bus_name := "Music"
+@export var layer_fade_time := 0.8
+@export var crossfade_time := 1.2
+## Bus for sound effects (falls back to Master if your project has no bus with this name).
+@export var sfx_bus := "SFX"
+
+var manifest: Dictionary = {}
+var current := ""
+var intensity := 3.0
+
+var _base_dir := ""
+var _players: Array[AudioStreamPlayer] = []
+var _active := 0
+var _sync: AudioStreamSynchronized
+var _layer_names: Array = []
+var _layer_levels: Dictionary = {}
+var _cue_player: AudioStreamPlayer
+var _lp: AudioEffectLowPassFilter
+var _lp_index := -1
+var _last_pos := 0.0
+var _loops := 0
+var _last_beat := -1
+var _last_section := ""
+var _duck_db := 0.0
+
+
+func _ready() -> void:
+	_base_dir = manifest_path.get_base_dir()
+	var f := FileAccess.open(manifest_path, FileAccess.READ)
+	if f == null:
+		push_error("OddPixelMusic: cannot open %s" % manifest_path)
+		return
+	var parsed = JSON.parse_string(f.get_as_text())
+	if typeof(parsed) == TYPE_DICTIONARY:
+		manifest = parsed
+	var bi := AudioServer.get_bus_index(bus_name)
+	if bi == -1:
+		AudioServer.add_bus()
+		bi = AudioServer.bus_count - 1
+		AudioServer.set_bus_name(bi, bus_name)
+		AudioServer.set_bus_send(bi, "Master")
+	_lp = AudioEffectLowPassFilter.new()
+	_lp.cutoff_hz = 20500.0
+	AudioServer.add_bus_effect(bi, _lp)
+	_lp_index = AudioServer.get_bus_effect_count(bi) - 1
+	for i in 2:
+		var p := AudioStreamPlayer.new()
+		p.bus = bus_name
+		add_child(p)
+		_players.append(p)
+	_cue_player = AudioStreamPlayer.new()
+	_cue_player.bus = bus_name
+	add_child(_cue_player)
+
+
+# ---------------------------------------------------------------- loading
+
+func _load_stream(file: String, loop: bool) -> AudioStream:
+	var s: AudioStream = load(_base_dir.path_join(file))
+	if s is AudioStreamOggVorbis:
+		(s as AudioStreamOggVorbis).loop = loop
+	elif s is AudioStreamWAV:
+		var w := s as AudioStreamWAV
+		w.loop_mode = AudioStreamWAV.LOOP_FORWARD if loop else AudioStreamWAV.LOOP_DISABLED
+		w.loop_begin = 0
+		if loop:
+			w.loop_end = int(round(w.get_length() * w.mix_rate))
+	elif s is AudioStreamMP3:
+		(s as AudioStreamMP3).loop = loop
+	return s
+
+
+func track_info(track: String = "") -> Dictionary:
+	var t := track if track != "" else current
+	return manifest.get("tracks", {}).get(t, {})
+
+
+func track_names() -> Array:
+	return manifest.get("tracks", {}).keys()
+
+
+# ---------------------------------------------------------------- playback
+
+func play(track: String, quantize_to_bar := true) -> void:
+	var info := track_info(track)
+	if info.is_empty():
+		push_error("OddPixelMusic: unknown track %s" % track)
+		return
+	if current != "" and _players[_active].playing and quantize_to_bar:
+		await get_tree().create_timer(time_to_next("bar")).timeout
+	var sync := AudioStreamSynchronized.new()
+	var layers: Dictionary = info.get("layers", {})
+	_layer_names = layers.keys()
+	_layer_levels = info.get("layer_levels", {})
+	if _layer_names.is_empty():
+		sync.stream_count = 1
+		sync.set_sync_stream(0, _load_stream(info["full"], true))
+	else:
+		sync.stream_count = _layer_names.size()
+		for i in _layer_names.size():
+			sync.set_sync_stream(i, _load_stream(layers[_layer_names[i]], true))
+			sync.set_sync_stream_volume(i, _layer_db(_layer_names[i], intensity))
+	var old := _players[_active]
+	_active = 1 - _active
+	var p := _players[_active]
+	p.stream = sync
+	_sync = sync
+	current = track
+	_last_pos = 0.0
+	_loops = 0
+	_last_beat = -1
+	_last_section = ""
+	if old.playing:
+		p.volume_db = -40.0
+		p.play()
+		var tw := create_tween().set_parallel(true)
+		tw.tween_property(p, "volume_db", _duck_db, crossfade_time)
+		tw.tween_property(old, "volume_db", -60.0, crossfade_time)
+		tw.chain().tween_callback(old.stop)
+	else:
+		p.volume_db = _duck_db
+		p.play()
+	track_changed.emit(track)
+
+
+func play_with_intro(track: String, cue_name: String) -> void:
+	## Plays a cue (QUANTIZE = "none") now and starts the track exactly when the cue's content ends.
+	var st: Dictionary = track_info(track).get("cues", {}).get(cue_name, {})
+	if st.is_empty():
+		play(track, false)
+		return
+	_cue_player.stream = _load_stream(st["file"], false)
+	_cue_player.play()
+	await get_tree().create_timer(float(st.get("lead_in_seconds", 0.0))).timeout
+	play(track, false)
+
+
+func stop(fade := 1.0) -> void:
+	var p := _players[_active]
+	var tw := create_tween()
+	tw.tween_property(p, "volume_db", -60.0, fade)
+	tw.tween_callback(p.stop)
+	current = ""
+
+
+# ---------------------------------------------------------------- adaptive layers
+
+func _layer_db(layer: String, level: float) -> float:
+	var need := float(_layer_levels.get(layer, 0))
+	var amt := clampf(level - need + 1.0, 0.0, 1.0)
+	return linear_to_db(maxf(amt, 0.0001))
+
+
+func set_intensity(level: float, fade := -1.0) -> void:
+	## 0 = harmony only, 1 = + bass, 2 = + drums & fx, 3 = + lead. Fractions blend.
+	intensity = clampf(level, 0.0, 3.0)
+	if _sync == null or _layer_names.is_empty():
+		return
+	var t := layer_fade_time if fade < 0.0 else fade
+	for i in _layer_names.size():
+		var from := _sync.get_sync_stream_volume(i)
+		var to := _layer_db(_layer_names[i], intensity)
+		var idx := i
+		create_tween().tween_method(func(v): _sync.set_sync_stream_volume(idx, v), from, to, t)
+
+
+# ---------------------------------------------------------------- timing
+
+func position() -> float:
+	## Playback position in seconds inside the loop, compensated for audio latency.
+	var p := _players[_active]
+	if not p.playing:
+		return 0.0
+	var pos := p.get_playback_position() + AudioServer.get_time_since_last_mix() - AudioServer.get_output_latency()
+	return maxf(pos, 0.0)
+
+
+func beat_seconds() -> float:
+	return float(track_info().get("beat_seconds", 0.5))
+
+
+func time_to_next(unit := "beat") -> float:
+	var u := beat_seconds() * (4.0 if unit == "bar" else 1.0)
+	if unit == "none" or current == "":
+		return 0.0
+	var r := u - fmod(position(), u)
+	return 0.0 if r > u - 0.01 else r
+
+
+func _process(_delta: float) -> void:
+	if current == "":
+		return
+	var pos := position()
+	if pos + 0.5 < _last_pos:
+		_loops += 1
+	_last_pos = pos
+	var info := track_info()
+	var beats_per_loop := int(info.get("bars", 1)) * 4
+	var b := _loops * beats_per_loop + int(floor(pos / beat_seconds()))
+	if b != _last_beat:
+		_last_beat = b
+		beat.emit(b)
+		if b % 4 == 0:
+			var bar_i := int(b / 4.0)
+			bar.emit(bar_i)
+			var sec := _section_at(bar_i % int(info.get("bars", 1)))
+			if sec != _last_section:
+				_last_section = sec
+				section_changed.emit(sec)
+
+
+func _section_at(bar_in_loop: int) -> String:
+	var sec_name := ""
+	for s in track_info().get("sections", []):
+		if int(s[1]) <= bar_in_loop:
+			sec_name = str(s[0])
+	return sec_name
+
+
+# ---------------------------------------------------------------- cues & mix moves
+
+func cue(cue_name: String, volume_db := 0.0) -> void:
+	var st: Dictionary = track_info().get("cues", {}).get(cue_name, {})
+	if st.is_empty():
+		st = manifest.get("cues", {}).get(cue_name, {})
+	if st.is_empty():
+		push_warning("OddPixelMusic: no cue %s" % cue_name)
+		return
+	await get_tree().create_timer(time_to_next(str(st.get("quantize", "beat")))).timeout
+	var sp := AudioStreamPlayer.new()
+	sp.bus = bus_name
+	sp.stream = _load_stream(st["file"], false)
+	sp.volume_db = volume_db
+	add_child(sp)
+	sp.finished.connect(sp.queue_free)
+	sp.play()
+
+
+func cue_names() -> Array:
+	return manifest.get("cues", {}).keys()
+
+
+func sfx_names() -> Array:
+	return manifest.get("sfx", {}).keys()
+
+
+func sfx(sfx_name: String, pitch_variation := 0.0, volume_db := 0.0) -> AudioStreamPlayer:
+	## Plays a sound effect from the project's SFX tab right away (not tied to the beat).
+	## pitch_variation 0.05 = up to ±5 % random pitch, so repeated shots don't sound identical.
+	var f: String = manifest.get("sfx", {}).get(sfx_name, "")
+	if f == "":
+		push_warning("OddPixelMusic: no sound effect %s" % sfx_name)
+		return null
+	var sp := AudioStreamPlayer.new()
+	sp.bus = sfx_bus if AudioServer.get_bus_index(sfx_bus) != -1 else "Master"
+	sp.stream = _load_stream(f, false)
+	sp.volume_db = volume_db
+	if pitch_variation > 0.0:
+		sp.pitch_scale = 1.0 + randf_range(-pitch_variation, pitch_variation)
+	add_child(sp)
+	sp.finished.connect(sp.queue_free)
+	sp.play()
+	return sp
+
+
+func muffle(amount: float, time := 0.4) -> void:
+	## 0 = open, 1 = heavily muffled (~500 Hz). Pause menus, underwater, taking big damage.
+	var target := lerpf(20500.0, 500.0, pow(clampf(amount, 0.0, 1.0), 0.5))
+	create_tween().tween_property(_lp, "cutoff_hz", target, time)
+
+
+func duck(db: float, hold: float, release := 0.6) -> void:
+	var p := _players[_active]
+	var tw := create_tween()
+	tw.tween_property(p, "volume_db", db, 0.15)
+	tw.tween_interval(hold)
+	tw.tween_property(p, "volume_db", 0.0, release)

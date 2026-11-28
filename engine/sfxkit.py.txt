@@ -1,0 +1,157 @@
+"""Odd Pixel Sound Engine — sfxkit: building blocks for one-shot sound effects (tools only, no sounds).
+
+  @sfx("name", peak)   register a sound in a project's sfx/*.py; render with: python3 ops.py sfx --project P
+  T(sec)               time axis        osc(freq, t, shape)    env(t, attack, decay)    noise(t)
+  filt / sweep_filter  Butterworth filters, time-varying sweeps        reverb / stereo / finish
+  metal_ring / noise_boom / crackle_field   textures
+"""
+import os
+import numpy as np
+from scipy.signal import butter, sosfilt
+from scipy.io import wavfile
+
+SR = 44100
+rng = np.random.default_rng(0)
+
+
+def seed(n):
+    """Reseed the noise source (each project uses its own seed)."""
+    global rng
+    rng = np.random.default_rng(int(n))
+
+
+def T(sec):
+    return np.arange(int(sec * SR)) / SR
+
+
+def filt(x, kind, f, o=2):
+    if kind == "band":
+        w = [max(f[0], 20) / (SR / 2), min(f[1], SR * 0.45) / (SR / 2)]
+    else:
+        w = min(max(f, 20), SR * 0.45) / (SR / 2)
+    return sosfilt(butter(o, w, kind, output="sos"), x)
+
+
+def sweep_filter(x, kind, f_start, f_end, segs=64, curve=1.0):
+    """Time-varying filter by overlapping segments."""
+    n = len(x)
+    out = np.zeros(n)
+    seg = max(n // segs, 64)
+    for a in range(0, n, seg):
+        p = (a / n) ** curve
+        f = f_start + (f_end - f_start) * p
+        pre = max(0, a - 512)
+        y = filt(x[pre:a + seg], kind, f)
+        out[a:a + seg] = y[a - pre:]
+    return out
+
+
+def osc(freq, t, shape="sine"):
+    f = np.broadcast_to(freq, t.shape)
+    ph = np.cumsum(f) / SR
+    if shape == "sine":
+        return np.sin(2 * np.pi * ph)
+    if shape == "square":
+        return np.sign(np.sin(2 * np.pi * ph))
+    if shape == "saw":
+        return 2 * (ph % 1) - 1
+    if shape == "tri":
+        return 2 * np.abs(2 * (ph % 1) - 1) - 1
+
+
+def env(t, a=0.002, decay=10.0):
+    return np.minimum(t / max(a, 1e-4), 1) * np.exp(-t * decay)
+
+
+def noise(t):
+    return rng.standard_normal(len(t))
+
+
+def reverb(x, sec=0.8, mix=0.25, damp=6000):
+    m = int(sec * SR)
+    tt = np.arange(m) / SR
+    out = np.zeros(len(x) + m)
+    out[: len(x)] += x
+    for ch_seed in range(1):
+        ir = filt(rng.standard_normal(m) * np.exp(-tt * 6.9 / sec), "low", damp)
+        ir /= np.sqrt((ir ** 2).sum())
+        wet = np.convolve(x, ir)[: len(out)]
+        out[: len(wet)] += wet * mix
+    return out
+
+
+def stereo(x, width=0.0, delay_ms=0.0):
+    d = int(delay_ms * SR / 1000)
+    L = x.copy()
+    R = np.concatenate([np.zeros(d), x])[: len(x)] if d else x.copy()
+    if width:
+        L, R = L * (1 + width * 0.2), R * (1 - width * 0.2)
+    return np.stack([L, R], 1)
+
+
+def finish(x, peak=0.9, fade=0.01):
+    x = np.asarray(x, float)
+    if x.ndim == 1:
+        x = x[:, None]
+    # trim trailing silence
+    mag = np.abs(x).max(1)
+    idx = np.where(mag > 1e-3 * mag.max())[0]
+    x = x[: idx[-1] + 1] if len(idx) else x
+    f = min(int(fade * SR), len(x))
+    x[-f:] *= np.linspace(1, 0, f)[:, None]
+    x = x - x.mean(0) * 0  # keep DC handling to filters
+    return x / np.abs(x).max() * peak
+
+
+SFX = {}
+
+
+def sfx(name, peak=0.9):
+    def deco(fn):
+        SFX[name] = (fn, peak)
+        return fn
+    return deco
+
+
+def metal_ring(t, base=320, decay=6):
+    partials = [1.0, 1.73, 2.41, 3.11, 4.37]
+    return sum(osc(base * p, t) * np.exp(-t * decay * (1 + i * 0.5)) / (i + 1) for i, p in enumerate(partials))
+
+
+def noise_boom(t, cutoff=180, decay=6.0, attack=0.002):
+    """Pitchless low boom: lowpassed noise, saturated. No sine sweep, so no 'boing'."""
+    x = filt(noise(t), "low", cutoff, 4)
+    x = x / (np.abs(x).max() + 1e-9)
+    return np.tanh(x * 3) * np.minimum(t / attack, 1) * np.exp(-t * decay)
+
+
+def crackle_field(t, count, start, end, lo=1000, hi=8000, gain=(0.1, 0.5), spread=1.5):
+    out = np.zeros(len(t))
+    for _ in range(count):
+        u = rng.uniform(0, 1) ** spread
+        s = int((start + (end - start) * u) * SR)
+        dt = T(rng.uniform(0.02, 0.06))
+        d = filt(noise(dt), "band", (lo, hi)) * env(dt, 0.0005, 90) * rng.uniform(*gain)
+        k = max(0, min(len(d), len(t) - s))
+        out[s:s + k] += d[:k]
+    return out
+
+
+
+def render_all(out, sounds=None, loops=()):
+    """Render registered sounds to out/sfx_<name>.wav. Names in `loops` (or ending in _loop) keep exact length."""
+    os.makedirs(out, exist_ok=True)
+    done = []
+    for name, (fn, peak) in (sounds or SFX).items():
+        x = np.asarray(fn(), float)
+        if x.ndim == 1:
+            x = x[:, None]
+        if name in loops or name.endswith("_loop"):
+            x = x / (np.abs(x).max() + 1e-12) * peak
+        else:
+            x = finish(x, peak)
+        x = np.clip(x, -1, 1)
+        p = f"{out}/sfx_{name}.wav"
+        wavfile.write(p, SR, (x * 32767).astype(np.int16))
+        done.append((name, len(x) / SR, x.shape[1]))
+    return done

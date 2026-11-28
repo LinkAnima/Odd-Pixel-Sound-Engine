@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Odd Pixel Sound Engine</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 128 128%27%3E%3Crect width=%27128%27 height=%27128%27 fill=%27%230E0E10%27/%3E%3Cpath d=%27M14 38 H78 V54 H94 V114 H14 Z%27 fill=%27%23F2F1EC%27/%3E%3Crect x=%27100%27 y=%2714%27 width=%2716%27 height=%2716%27 fill=%27%23F2F1EC%27/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a studio tool from Odd Pixel — short, dry, exact.
+   IDEA: a grid with one pixel that breaks out: the step grid is the grid, the playhead is the odd pixel.
+   COLOUR and TYPE: Void ground, Bone ink, one Signal orange (playhead / primary export / clip); Space Grotesk + JetBrains Mono.
+   LAYOUT: header + tabs; parts | editor | inspector; stacks on phones. */
+:root{color-scheme:dark;--ground:#0E0E10;--surface:#18181B;--raise:#202024;--line:#2A2A2E;--grid:#3A3A3F;--ink:#F2F1EC;--muted:#A3A29C;--dim:#5A5953;--signal:#FF5A1F;--on-ink:#0E0E10}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--ground);color:var(--ink);font:16px/1.5 "Space Grotesk",system-ui,sans-serif;overflow-x:clip}
+button,select,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+button[disabled]{cursor:default;opacity:.45}
+:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace}
+.lab{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px;letter-spacing:.1em;color:var(--muted);text-transform:uppercase}
+.lab.mini{display:inline-flex;align-items:center;gap:8px;font-size:11px}
+.lab.mini select{min-height:36px;font-size:13px;text-transform:none;letter-spacing:0;color:var(--ink)}
+.lab.col{display:flex;flex-direction:column;gap:6px;flex:1 1 180px}
+.lab.col select{text-transform:none;letter-spacing:0;color:var(--ink);font-family:"Space Grotesk",sans-serif}
+.sr{position:absolute;left:-9999px}
+.btn{min-height:44px;padding:0 16px;border:1px solid var(--line);background:var(--surface);display:inline-flex;align-items:center;justify-content:center;gap:8px;font-size:15px;border-radius:0;white-space:nowrap}
+.btn:hover:not([disabled]){border-color:var(--grid)}
+.btn.ink{background:var(--ink);color:var(--on-ink);border-color:var(--ink)}
+.btn.signal{background:var(--signal);color:#0E0E10;border-color:var(--signal);font-weight:700}
+.btn.ghost{background:none}
+.btn.dash{border-style:dashed;border-color:var(--grid);background:none;color:var(--muted);width:100%}
+.icon{width:44px;padding:0}
+.field{display:flex;flex-direction:column;gap:2px;border:1px solid var(--line);padding:4px 10px;min-height:44px;justify-content:center}
+.field input,.field select{background:var(--ground);border:0!important;font-family:"JetBrains Mono",monospace;font-size:15px;padding:0!important;min-height:22px!important}
+select,input[type=text],input[type=number],textarea{background:var(--ground);border:1px solid var(--grid);min-height:44px;padding:0 10px;font-size:16px;border-radius:0}
+input[type=range]{accent-color:var(--ink);width:100%;margin:0;min-height:28px}
+input[type=checkbox]{accent-color:var(--ink);width:20px;height:20px;margin:0}
+kbd{font-family:"JetBrains Mono",monospace;font-size:12px;border:1px solid var(--grid);padding:2px 6px;background:var(--surface);white-space:nowrap}
+/* header */
+header.top{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px;padding:12px max(2vw,16px);border-bottom:1px solid var(--line);position:relative}
+.brand{display:flex;align-items:center;gap:12px;text-decoration:none;color:var(--ink)}
+.brand b{font-size:16px;letter-spacing:-.02em}
+.proj{display:flex;align-items:center;gap:10px;padding-left:20px;border-left:1px solid var(--line)}
+.proj input{background:none;border:0;min-height:36px;font-weight:500;font-size:16px;padding:0;width:180px}
+#keyMode{width:132px}
+.chip{font-family:"JetBrains Mono",monospace;font-size:12px;letter-spacing:.06em;color:var(--muted);border:1px solid var(--line);padding:6px 8px;background:none;min-height:32px}
+.chip.on{color:var(--ink);border-color:var(--ink)}
+.transport{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:auto}
+.playgrp{display:flex;align-items:center;gap:8px}
+.status{font-family:"JetBrains Mono",monospace;font-size:12px;letter-spacing:.06em;color:var(--muted);display:flex;align-items:center;gap:8px;min-height:44px;max-width:300px}
+.status i{width:8px;height:8px;background:var(--dim);display:inline-block;flex:none}
+.status.busy i{background:var(--ink);animation:blink 1s steps(2) infinite}
+@keyframes blink{50%{opacity:.2}}
+.progress{position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--line);display:none}
+.progress i{display:block;height:100%;width:0;background:var(--ink);transition:width .4s}
+nav.tabs{display:flex;align-items:center;gap:4px;padding:0 max(2vw,16px);border-bottom:1px solid var(--line)}
+.tablist{display:flex;overflow-x:auto;flex:1 1 auto}
+.navr{display:flex;align-items:center;gap:8px;flex:none;margin-left:auto}
+nav.tabs a{flex:none;padding:12px 16px;color:var(--muted);text-decoration:none;font-family:"JetBrains Mono",monospace;font-size:12px;letter-spacing:.12em;border-bottom:2px solid transparent;white-space:nowrap}
+nav.tabs a[aria-current=page]{color:var(--ink);border-bottom-color:var(--ink)}
+nav.tabs a.dis{opacity:.4;pointer-events:none}
+nav.tabs a small{color:var(--dim);margin-left:6px}
+.view{display:none}.view.on{display:block}
+.menu{position:relative}
+.menu .pop{position:absolute;top:100%;left:0;min-width:100%;background:var(--surface);border:1px solid var(--grid);z-index:20;display:none;flex-direction:column}
+.menu .pop.right{left:auto;right:0}
+.menu .pop.on{display:flex}
+.menu .pop button{min-height:44px;border:0;border-bottom:1px solid var(--line);background:none;text-align:left;padding:0 14px;white-space:nowrap}
+.menu .pop button:hover{background:var(--raise)}
+/* studio */
+.studio{display:flex;flex-wrap:wrap;min-height:calc(100vh - 120px)}
+.parts{flex:1 1 220px;max-width:280px;border-right:1px solid var(--line);padding:16px;display:flex;flex-direction:column;gap:8px}
+.part{display:flex;align-items:center;gap:8px;border:1px solid var(--line);padding:6px 6px 6px 12px;min-height:56px;background:none;text-align:left;width:100%;cursor:pointer}
+.part.sel{border-color:var(--ink);background:var(--surface)}
+.part .nm{flex:1;display:flex;flex-direction:column;line-height:1.25}
+.part .nm small{font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--muted)}
+.pill{font-family:"JetBrains Mono",monospace;font-size:10px;border:1px solid var(--grid);padding:0 4px;color:var(--muted)}
+.ms{width:32px;height:32px;border:1px solid var(--line);background:none;font-family:"JetBrains Mono",monospace;font-size:12px;padding:0;flex:none}
+.ms.on{background:var(--ink);color:var(--on-ink);border-color:var(--ink)}
+.ctxbar{display:flex;flex-direction:column;gap:6px;padding-bottom:10px;border-bottom:1px solid var(--line);margin-bottom:4px}
+.ctxbar small{color:var(--muted);font-size:13px;line-height:1.35}
+.editor{flex:999 1 560px;padding:16px 20px;display:flex;flex-direction:column;gap:16px}
+.ehead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px}
+.ehead h2{margin:0;font-size:26px;letter-spacing:-.02em;line-height:1.1}
+.tools{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.seg{display:flex}
+.seg button{min-height:44px;min-width:44px;border:1px solid var(--line);background:none;font-family:"JetBrains Mono",monospace;font-size:13px;padding:0 12px}
+.seg button+button{border-left:0}
+.seg button.on{background:var(--ink);color:var(--on-ink);border-color:var(--ink)}
+.pager{display:flex;align-items:center;gap:4px}
+.pager button{min-width:44px;padding:0}
+.scroll{overflow-x:auto}
+.dgrid{display:grid;grid-template-columns:200px repeat(16,minmax(0,1fr));gap:4px;min-width:720px;position:relative}
+.dgrid.heads span{height:12px;align-self:end}
+.cell{height:44px;border:1px solid var(--line);background:var(--surface);padding:0;touch-action:none}
+.cell.beat{background:var(--raise)}
+.cell.x{background:var(--dim);border-color:var(--dim)}
+.cell.X{background:var(--ink);border-color:var(--ink)}
+.cell.now{outline:1px solid var(--ink);outline-offset:-1px}
+.rowh{display:flex;gap:4px;align-items:center}
+.rowh select{flex:1;min-height:44px;font-size:13px;padding:0 6px}
+.rowh .rowvol{width:56px;flex:none;min-height:0}
+.rowh .x{flex:none}
+.rowh select{min-width:0}
+.odd{position:absolute!important;width:10px;height:10px!important;background:var(--signal);top:-6px;pointer-events:none;justify-self:start}
+.roll{display:grid;grid-template-columns:64px minmax(0,1fr)}
+.keys span{display:flex;align-items:center;height:22px;font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--muted);padding-right:6px;justify-content:flex-end}
+.keys span.root{color:var(--ink)}
+.lane{position:relative;background:var(--surface);cursor:crosshair;touch-action:none;overflow:hidden}
+.lane:focus-visible{outline-offset:-2px}
+.lane .row{position:absolute;left:0;right:0;height:22px;border-top:1px solid var(--line)}
+.lane .row.root{background:var(--raise)}
+.lane .vl{position:absolute;top:0;bottom:0;width:1px;background:var(--line)}
+.lane .vl.beat{background:var(--grid)}
+.lane .vl.bar{background:var(--muted)}
+.note{position:absolute;height:18px;background:var(--ink);border:0;padding:0;cursor:grab;touch-action:none}
+.note.sel{background:var(--muted);box-shadow:0 0 0 2px var(--ground),0 0 0 3px var(--ink);z-index:2}
+.note.slide{box-shadow:inset 0 -4px 0 var(--dim)}
+.note.out{background:var(--dim)}
+.note .grip{position:absolute;right:0;top:0;bottom:0;width:8px;cursor:ew-resize;background:linear-gradient(90deg,transparent 3px,var(--dim) 3px,var(--dim) 5px,transparent 5px)}
+.box{position:absolute;border:1px dashed var(--ink);background:rgba(242,241,236,.06);pointer-events:none;z-index:3}
+.ph{position:absolute;top:0;bottom:0;width:2px;background:var(--signal);pointer-events:none;z-index:4}
+.vrow{display:grid;grid-template-columns:64px minmax(0,1fr);margin-top:6px}
+.vrow .lab{font-size:10px;align-self:center}
+.vlane{position:relative;height:48px;background:var(--surface);border-top:1px solid var(--line);cursor:ns-resize;touch-action:none}
+.vlane i{position:absolute;bottom:0;width:6px;background:var(--muted)}
+.vlane i.sel{background:var(--ink)}
+.hint{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.autos{display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line);padding-top:12px}
+.autos select{min-height:36px;font-size:14px}
+.autorow{display:grid;grid-template-columns:140px minmax(0,1fr) 32px;gap:8px;align-items:center}
+.autorow>span{font-size:14px;display:flex;flex-direction:column;line-height:1.25}
+.autorow small{font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--muted)}
+.lanebox{position:relative;height:72px;background:var(--surface);border:1px solid var(--line);cursor:crosshair;touch-action:none}
+.lanebox svg{display:block}
+.lanetip{position:absolute;right:6px;top:4px;font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--ink);background:var(--ground);padding:0 4px;pointer-events:none}
+.render{display:flex;flex-wrap:wrap;align-items:center;gap:12px 24px;border:1px solid var(--line);background:var(--surface);border-radius:16px;padding:14px 18px}
+.wave{flex:1 1 320px;height:56px;position:relative}
+.wave canvas{position:absolute;inset:0;width:100%;height:100%}
+.stats{display:flex;flex-wrap:wrap;gap:20px}
+.stats div{display:flex;flex-direction:column}
+.stats b{font-family:"JetBrains Mono",monospace;font-weight:400;font-size:15px;white-space:nowrap}
+.insp{flex:1 1 280px;max-width:360px;border-left:1px solid var(--line);padding:16px 20px;display:flex;flex-direction:column;gap:18px}
+.ig{display:flex;flex-direction:column;gap:8px}
+.prm{display:flex;flex-direction:column;gap:2px}
+.prm .t{display:flex;justify-content:space-between;gap:8px;font-family:"JetBrains Mono",monospace;font-size:12px;color:var(--muted)}
+.prm .t b{font-weight:400;color:var(--ink)}
+.fxrow{display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--surface);padding:6px 6px 6px 12px}
+.fxrow span{flex:0 0 96px;font-size:14px}
+.fxrow input{flex:1}
+.x{width:32px;height:32px;border:0;background:none;color:var(--muted);padding:0;flex:none}
+.x:hover:not([disabled]){color:var(--ink)}
+/* pages */
+.band{padding:clamp(24px,4vw,56px) max(4vw,16px);max-width:1320px;margin:0 auto}
+.hero{display:flex;flex-wrap:wrap;gap:32px;align-items:flex-end;padding:40px;border:1px solid var(--line);border-radius:16px;background-image:radial-gradient(var(--grid) 1.2px,transparent 1.3px);background-size:16px 16px}
+.hero h1{margin:0;font-size:clamp(40px,6vw,64px);line-height:1;letter-spacing:-.04em;text-wrap:balance}
+.hero p{margin:12px 0 0;color:var(--muted);font-size:17px;max-width:540px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:22px;display:flex;flex-direction:column;gap:12px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:20px}
+.ex h3{margin:0;font-size:22px;letter-spacing:-.02em}
+.ex p{margin:0;color:var(--muted);font-size:15px;flex:1}
+.acts{display:flex;gap:8px;flex-wrap:wrap}
+.sec h2,.pageh{font-size:34px;letter-spacing:-.02em;margin:0;line-height:1.1}
+.sub{margin:0;color:var(--muted);max-width:720px}
+.songgrid{display:grid;min-width:760px;border:1px solid var(--line)}
+.songgrid>*{border-bottom:1px solid var(--line);border-right:1px solid var(--line)}
+.shead{padding:8px;display:flex;flex-direction:column;gap:4px;background:var(--surface)}
+.shead input{min-height:36px;font-size:14px;padding:0 6px}
+.shead .r{display:flex;gap:4px;align-items:center}
+.shead select{min-height:36px;font-size:13px;padding:0 4px;flex:1}
+.tog{min-height:48px;border:0;background:none;padding:6px}
+.tog i{display:flex;align-items:center;justify-content:center;height:100%;min-height:34px;background:var(--ink);color:var(--on-ink);font-style:normal;font-family:"JetBrains Mono",monospace;font-size:12px}
+.tog.off i{background:none;border:1px dashed var(--grid)}
+.lname{padding:8px 12px;display:flex;flex-direction:column;justify-content:center;font-size:14px}
+.lname small{font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--muted)}
+.marks{position:relative;height:18px;flex:1 1 100%}
+.marks span{position:absolute;top:0;font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--muted);border-left:1px solid var(--grid);padding-left:4px;white-space:nowrap}
+.songwrap{display:flex;flex-direction:column;flex:1 1 320px;gap:4px}
+.songwrap .wave{flex:none;width:100%}
+/* mixer */
+.mixer{display:flex;gap:12px;align-items:stretch}
+.strips{display:flex;gap:8px;overflow-x:auto;flex:1;padding-bottom:6px}
+.strip{flex:0 0 132px;display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);background:var(--surface);padding:12px}
+.strip b{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.strip.muted{opacity:.55}
+.strip.master{flex-basis:200px;border-color:var(--grid)}
+.strip .r{display:flex;gap:6px}
+.strip output{font-size:13px}
+.fadewrap{display:flex;gap:8px;height:220px;align-items:stretch}
+.meter{width:12px;height:100%}
+.fader{writing-mode:vertical-lr;direction:rtl;width:32px!important;height:100%;min-height:0!important}
+/* cues / sfx */
+.sfxl{flex:1 1 220px;max-width:300px;border-right:1px solid var(--line);padding:16px;display:flex;flex-direction:column;gap:8px}
+.opts{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.opt{display:flex;gap:14px;align-items:flex-start;padding:16px;border:1px solid var(--line);cursor:pointer}
+.opt:has(input:checked){border-color:var(--ink);background:var(--surface)}
+.opt.dis{opacity:.5;cursor:default}
+.opt input{flex:none;margin-top:2px}
+.opt b{display:block;font-weight:500}
+.opt small{color:var(--muted);font-size:14px}
+.pf{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line);padding-bottom:10px}
+.pf .mono{font-size:14px;text-align:right}
+.empty{color:var(--muted);border:1px dashed var(--grid);padding:24px;text-align:center}
+/* overlays */
+.toast{pointer-events:none;position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ink);color:var(--on-ink);padding:12px 18px;font-size:15px;max-width:min(640px,90vw);display:none;z-index:50}
+.toast.on{display:block}
+.modal{position:fixed;inset:0;background:rgba(14,14,16,.72);display:none;align-items:center;justify-content:center;z-index:40;padding:16px}
+.modal.on{display:flex}
+.modal .dlg{background:var(--surface);border:1px solid var(--grid);border-radius:16px;width:min(720px,100%);max-height:86vh;display:flex;flex-direction:column}
+.modal .mh{display:flex;justify-content:space-between;align-items:center;padding:16px 20px;border-bottom:1px solid var(--line)}
+.modal .mh h2{margin:0;font-size:22px;letter-spacing:-.02em}
+.modal .mb{padding:18px 20px;overflow:auto}
+.modal .mf{display:flex;justify-content:flex-end;gap:8px;padding:12px 20px;border-top:1px solid var(--line)}
+.keys2{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:18px}
+.keys2 section{display:flex;flex-direction:column;gap:6px}
+.keys2 div{display:flex;justify-content:space-between;gap:12px;align-items:baseline;font-size:14px;border-bottom:1px solid var(--line);padding-bottom:4px}
+.keys2 div span{color:var(--muted);text-align:right}
+.hist{display:flex;flex-direction:column;gap:6px}
+.hrow{display:flex;justify-content:space-between;align-items:center;gap:12px;border:1px solid var(--line);padding:8px 8px 8px 14px}
+.hrow span{display:flex;flex-direction:column}
+.hrow small{font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--muted)}
+.guide{position:fixed;left:16px;bottom:16px;width:300px;background:var(--surface);border:1px solid var(--grid);border-radius:16px;z-index:30;overflow:hidden}
+.guide.min{width:auto}
+.guide.min .ghead{gap:14px}
+body.guided{padding-bottom:84px}
+.guide .ghead{width:100%;display:flex;justify-content:space-between;align-items:center;min-height:44px;padding:0 16px;border:0;background:none}
+.guide ol{list-style:none;margin:0;padding:0 16px 8px;display:flex;flex-direction:column;gap:8px;font-size:14px}
+.guide li{display:flex;gap:10px;align-items:center}
+.guide li i{width:12px;height:12px;border:1px solid var(--grid);flex:none}
+.guide li.done{color:var(--muted);text-decoration:line-through}
+.guide li.done i{background:var(--ink);border-color:var(--ink)}
+.guide .gfoot{display:flex;gap:4px;padding:0 8px 8px}
+.guide .gfoot .btn{min-height:36px;font-size:13px;padding:0 10px}
+@media(max-width:900px){nav.tabs{flex-wrap:wrap}.tablist{flex-basis:100%}.navr{width:100%;justify-content:space-between;border-top:1px solid var(--line)}.navr .status{max-width:calc(100% - 60px)}.status span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.parts,.insp,.sfxl{max-width:none;flex-basis:100%;border:0;border-bottom:1px solid var(--line)}.proj input{width:150px}.guide{left:16px;right:16px;width:auto}.mixer{flex-direction:column}}
+@media(prefers-reduced-motion:reduce){.status.busy i{animation:none}.progress i{transition:none}}
+</style>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#projects" aria-label="Odd Pixel Sound Engine, projects">
+    <svg width="28" height="28" viewBox="0 0 128 128" aria-hidden="true"><path d="M0 28 H80 V48 H100 V128 H0 Z" fill="currentColor"/><rect x="108" y="0" width="20" height="20" fill="currentColor"/></svg>
+    <span style="display:flex;flex-direction:column;line-height:1.2"><b>Sound Engine</b><span class="lab" style="font-size:10px">Odd Pixel · v6</span></span>
+  </a>
+  <div class="proj" id="projBox">
+    <input id="projName" type="text" aria-label="Project name">
+    <button class="chip" id="seedBtn" title="Re-roll the random seed (humanising, ghost notes, chops, reverb, sound effects)">SEED</button>
+  </div>
+  <div class="transport" id="transport">
+    <div class="playgrp"><button class="btn ink icon" id="playBtn" aria-label="Play" title="Play / stop (Space)"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" id="playIco"><path d="M4 2 L14 8 L4 14 Z" fill="currentColor"/></svg></button><span class="lab" id="playWhat" style="font-size:10px;width:40px">Loop</span></div>
+    <label class="field"><span class="lab" style="font-size:10px">BPM</span><input id="bpm" type="number" min="40" max="220" step="1" style="width:64px"></label>
+    <label class="field"><span class="lab" style="font-size:10px">Key</span><select id="keyRoot"></select></label>
+    <label class="field"><span class="lab" style="font-size:10px">Mode</span><select id="keyMode"></select></label>
+    <label class="field"><span class="lab" style="font-size:10px">Bars</span><select id="bars"><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select></label>
+    <label class="field" style="min-width:110px"><span class="lab" style="font-size:10px" id="swingLab">Swing</span><input id="swing" type="range" min="0" max="0.4" step="0.01"></label>
+    <button class="btn ghost icon" id="undoBtn" aria-label="Undo" title="Undo (Ctrl+Z)"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M6 3 L2 7 L6 11 M2 7 H11 a4.5 4.5 0 0 1 0 9 H8" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
+    <button class="btn ghost icon" id="redoBtn" aria-label="Redo" title="Redo (Ctrl+Shift+Z)"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M12 3 L16 7 L12 11 M16 7 H7 a4.5 4.5 0 0 0 0 9 H10" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
+    <button class="btn ghost icon" id="histBtn" aria-label="Version history" title="Version history"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 5 V9 L12 11" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
+    <button class="chip" id="midiBtn" aria-pressed="false">MIDI</button>
+  </div>
+  <div class="progress" id="progress" aria-hidden="true"><i></i></div>
+</header>
+<nav class="tabs" aria-label="Views"><div class="tablist">
+  <a href="#projects" data-view="projects">PROJECTS<small>1</small></a>
+  <a href="#studio" data-view="studio">LOOP<small>2</small></a>
+  <a href="#song" data-view="song">SONG<small>3</small></a>
+  <a href="#mix" data-view="mix">MIX<small>4</small></a>
+  <a href="#cues" data-view="cues">CUES<small>5</small></a>
+  <a href="#sfx" data-view="sfx">SFX<small>6</small></a>
+  <a href="#export" data-view="export">EXPORT<small>7</small></a></div>
+  <div class="navr">
+    <div class="status" id="status" aria-live="polite"><i></i><span id="statusText">Starting</span></div>
+    <div class="menu" id="helpMenu">
+      <button class="btn ghost icon" id="helpBtn" data-menu="helpPop" aria-label="Help" aria-haspopup="true" title="Help (?)">?</button>
+      <div class="pop right" id="helpPop"><button data-help="keys">Keyboard shortcuts</button><button data-help="history">Version history</button><button data-help="guide">Show getting started</button><button data-help="diag">Diagnostics</button></div>
+    </div>
+  </div>
+</nav>
+
+<section class="view" id="v-projects">
+  <div class="band" style="display:flex;flex-direction:column;gap:48px">
+    <div class="hero">
+      <div style="flex:1 1 420px">
+        <span class="lab">Projects</span>
+        <h1>Every project starts empty.</h1>
+        <p>No presets from last time. Each project gets its own seed, its own sounds and its own rules, so the next soundtrack doesn&#39;t sound like the last one.</p>
+      </div>
+      <form class="card" id="newForm" style="flex:1 1 320px;max-width:440px">
+        <b style="font-size:20px">New project</b>
+        <label class="lab" for="newName">Name</label>
+        <input id="newName" type="text" placeholder="The game or album this is for">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+          <span class="lab">Seed: random</span>
+          <button class="btn ink" type="submit">Create project</button>
+        </div>
+      </form>
+    </div>
+    <div class="sec">
+      <h2>Genre examples</h2>
+      <p class="sub" style="margin:8px 0 20px">Eight starting points, each made only from the engine&#39;s synths. Listen, then open one as your own project and pull it apart. Opening one copies it: the example stays as it was.</p>
+      <div class="cards" id="exCards"></div>
+    </div>
+    <div class="sec">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:16px">
+        <h2>Your projects</h2>
+        <label class="btn ghost" style="cursor:pointer">Import project or MIDI file<input type="file" id="importFile" accept=".json,.mid,.midi,application/json,audio/midi" style="display:none"></label>
+      </div>
+      <div class="cards" id="projCards"></div>
+      <p class="lab" id="storeNote" style="margin-top:14px"></p>
+    </div>
+  </div>
+</section>
+
+<section class="view" id="v-studio">
+  <div class="studio">
+    <aside class="parts" aria-label="Parts">
+      <div class="ctxbar"><label class="lab" for="ctxSel">Editing</label><select id="ctxSel"></select><small id="ctxNote"></small></div>
+      <span class="lab" style="padding:0 4px 4px">Parts</span>
+      <div id="partList" style="display:flex;flex-direction:column;gap:6px"></div>
+      <div class="menu">
+        <button class="btn dash" data-menu="addPartPop" aria-haspopup="true">+ Add part</button>
+        <div class="pop" id="addPartPop">
+          <button data-add="drums">Drums</button><button data-add="notes">Instrument</button>
+          <button data-add="line">Bass line</button><button data-add="break">Breakbeat</button><button data-add="midi">Import MIDI file…</button>
+        </div>
+      </div>
+      <input type="file" id="midiFile" accept=".mid,.midi,audio/midi" style="display:none">
+    </aside>
+    <main class="editor" id="editor"></main>
+    <aside class="insp" id="insp" aria-label="Inspector"></aside>
+  </div>
+</section>
+
+<section class="view" id="v-song">
+  <div class="band" style="display:flex;flex-direction:column;gap:20px;max-width:none">
+    <div class="ehead">
+      <h2 class="pageh">Arrangement</h2>
+      <div class="tools">
+        <label style="display:flex;gap:8px;align-items:center;font-size:15px"><input type="checkbox" id="transitions"> Auto transitions</label>
+        <button class="btn" id="addSec">Add section</button>
+        <button class="btn ink" id="songPlay">Render &amp; play song</button>
+      </div>
+    </div>
+    <p class="sub">Each part repeats its loop. Click a cell to cycle it: pattern A, pattern B (for parts that have one), off. Auto transitions add a crash on each new section, a riser through Build sections and an impact on each Drop.</p>
+    <div class="scroll" id="songGrid"></div>
+    <div class="render"><div class="songwrap"><div class="marks" id="songMarks"></div><div class="wave"><canvas id="songWave"></canvas></div></div><div class="stats" id="songStats"></div></div>
+    <div class="autos">
+      <div class="ehead"><span class="lab">Song automation (across the whole arrangement)</span>
+        <div class="tools"><select id="sautoPart" aria-label="Part"></select><select id="sautoParam" aria-label="Parameter"></select><button class="btn" id="sautoAdd">Add lane</button></div></div>
+      <div id="songAuto" style="display:flex;flex-direction:column;gap:8px"></div>
+      <p class="lab" style="margin:0">Lanes run in bars. Use them for slow changes: a filter opening over the intro, a part fading out at the end.</p>
+    </div>
+  </div>
+</section>
+
+<section class="view" id="v-mix">
+  <div class="band" style="display:flex;flex-direction:column;gap:20px;max-width:none">
+    <div class="ehead"><h2 class="pageh">Mixer</h2><div class="stats" id="mixStats"></div></div>
+    <p class="sub">Meters move with whatever is playing. Faders, pans and sends change the next render; only the mix is recalculated, not the parts.</p>
+    <div class="mixer"><div class="strips" id="mixStrips"></div><div id="mixMaster"></div></div>
+  </div>
+</section>
+
+<section class="view" id="v-cues">
+  <div class="band" style="display:flex;flex-direction:column;gap:20px">
+    <div class="ehead"><h2 class="pageh">Cues</h2>
+      <div class="tools"><button class="btn" data-newcue="sting">+ Sting</button><button class="btn" data-newcue="win">+ Victory</button><button class="btn" data-newcue="lose">+ Game over</button><button class="btn ghost" data-newcue="empty">+ Empty cue</button></div></div>
+    <p class="sub">Short music the game plays once, in this song&#39;s key and tempo. New cues start from your loop&#39;s own parts; edit their notes in the Loop editor. The export tells the game whether to start each cue on the next beat, the next bar, or straight away.</p>
+    <div class="cards" id="cueCards"></div>
+  </div>
+</section>
+
+<section class="view" id="v-sfx">
+  <div class="studio">
+    <aside class="sfxl" aria-label="Sounds">
+      <span class="lab" style="padding:0 4px 4px">Sound effects</span>
+      <div id="sfxList" style="display:flex;flex-direction:column;gap:6px"></div>
+      <div class="menu"><button class="btn dash" data-menu="sfxRecipes" aria-haspopup="true">+ New sound</button><div class="pop" id="sfxRecipes"></div></div>
+    </aside>
+    <main class="editor" id="sfxEd"></main>
+  </div>
+</section>
+
+<section class="view" id="v-export">
+  <div class="band" style="display:flex;flex-wrap:wrap;gap:32px">
+    <div style="flex:999 1 540px;display:flex;flex-direction:column;gap:24px">
+      <div><span class="lab" id="exLabel">Export</span><h1 style="margin:6px 0 0;font-size:clamp(40px,6vw,64px);line-height:1;letter-spacing:-.04em">Deliver it.</h1></div>
+      <fieldset style="border:0;margin:0;padding:0">
+        <legend class="lab" id="exLegend" style="margin-bottom:12px">What goes in the zip</legend>
+        <div class="opts" id="exOpts"></div>
+      </fieldset>
+      <div style="display:flex;flex-wrap:wrap;gap:16px" id="exFormats">
+        <label class="lab col">WAV format<select id="o-bits"><option value="16">16-bit</option><option value="float">32-bit float</option></select></label>
+        <label class="lab col">Loudness<select id="o-lufs"><option value="-16">−16 LUFS (games)</option><option value="-14">−14 LUFS (streaming)</option><option value="-18">−18 LUFS (quiet)</option></select></label>
+        <label class="lab col">Mastering<select id="o-master"><option value="game">Game (dynamic)</option><option value="album">Album (glued)</option><option value="gentle">Gentle</option><option value="off">Off</option></select></label>
+      </div>
+    </div>
+    <aside style="flex:1 1 320px;max-width:420px">
+      <div class="card" style="gap:16px">
+        <b style="font-size:20px">Pre-flight check</b>
+        <div id="preflight" style="display:flex;flex-direction:column;gap:10px"></div>
+        <button class="btn signal" id="exportBtn" style="min-height:52px">Export .zip</button>
+        <button class="btn" id="saveProj">Save project file (.json)</button>
+        <small style="color:var(--muted)" id="exNote">Renders run in your browser. Nothing is uploaded.</small>
+      </div>
+    </aside>
+  </div>
+</section>
+
+<aside class="guide" id="guide" hidden aria-label="Getting started"></aside>
+<div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="dlg"><div class="mh"><h2 id="modalTitle"></h2><button class="x" id="modalClose" aria-label="Close">✕</button></div><div class="mb" id="modalBody"></div><div class="mf" id="modalFoot"></div></div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+
+<script src="js/util.js"></script>
+<script src="js/engine.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/state.js"></script>
+<script src="js/lane.js"></script>
+<script src="js/midi.js"></script>
+<script src="js/views/projects.js"></script>
+<script src="js/views/studio.js"></script>
+<script src="js/views/song.js"></script>
+<script src="js/views/mixer.js"></script>
+<script src="js/views/cues.js"></script>
+<script src="js/views/sfx.js"></script>
+<script src="js/views/export.js"></script>
+<script src="js/views/help.js"></script>
+<script src="js/main.js"></script>
+</body>
+</html>

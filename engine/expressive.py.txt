@@ -1,0 +1,225 @@
+"""Expressive, human-sounding lead with a duet harmony voice and ensemble chorus."""
+import numpy as np
+from core import SR, hz, lp, hp, bp, tvf, ph_from_f
+
+
+def smooth_noise(rng, n, rate_hz, depth):
+    k = max(int(n / SR * rate_hz) + 3, 4)
+    pts = rng.standard_normal(k) * depth
+    pts[-1] = pts[0]  # circular, so the loop stays seamless
+    return np.interp(np.linspace(0, k - 1, n), np.arange(k), pts)
+
+
+def third_below(m, pcs):
+    for iv in (-3, -4, -5):
+        if (m + iv) % 12 in pcs:
+            return m + iv
+    return m - 3
+
+
+def _voice(T, notes, cut, rng, bright=1.0, scoop=0.45, vib_depth=0.2, soft=False):
+    x_, gate, acc, onset, f = T.line(notes, "saw", glide=0.07, a=0.014 if not soft else 0.03, r=0.08)
+    n = T.n
+    t = np.arange(n) / SR
+    # pitch life: scoop into each note, delayed vibrato, slow drift
+    scoop_c = -scoop * np.exp(-onset * 28)
+    vib = vib_depth * np.sin(2 * np.pi * 5.3 * t + smooth_noise(rng, n, 0.5, 0.8)) * np.clip((onset - 0.16) / 0.35, 0, 1)
+    drift = smooth_noise(rng, n, 1.5, 0.04)
+    fm = f * 2 ** ((scoop_c + vib + drift) / 12)
+    ph = ph_from_f(fm)
+    pw = 0.5 + 0.18 * np.sin(2 * np.pi * 0.6 * t)
+    x = (2 * (ph % 1) - 1) * 0.6 + np.where((ph % 1) < pw, 0.5, -0.5)
+    x += 0.45 * (2 * ((ph * 1.0045 + 0.37) % 1) - 1) + 0.35 * (2 * ((ph * 0.9962 + 0.71) % 1) - 1)
+    if soft:
+        x = 0.6 * x + 0.8 * np.sin(2 * np.pi * ph)
+    # brightness follows each note's attack and the accent, like a player digging in
+    c = cut * bright * (0.45 + 0.9 * np.exp(-onset * 4.5)) * (0.8 + 0.35 * acc)
+    y = tvf(x, np.clip(c, 200, 16000), 0.85)
+    breath = bp(rng.standard_normal(n), 1800, 7000) * 0.05
+    swell = 0.82 + 0.18 * np.clip(onset / 0.45, 0, 1)
+    return (y + breath) * gate * swell * 0.2
+
+
+def humanize(notes, rng, step_sec, t_ms=7, vel=0.12):
+    out = []
+    for st, ln, m, ac, sl in notes:
+        j = rng.normal(0, t_ms / 1000) / step_sec
+        out.append((st + j, ln, m, float(np.clip(ac * (1 - vel * rng.random()), 0.3, 1)), sl))
+    return out
+
+
+def ensemble(L, R, depth_ms=3.0, base_ms=11.0, mix=0.4):
+    """Stereo chorus: two modulated delay taps, circular."""
+    n = len(L)
+    t = np.arange(n) / SR
+    out = []
+    for src, phase in ((L, 0.0), (R, np.pi / 2)):
+        d = (base_ms + depth_ms * np.sin(2 * np.pi * 0.35 * t + phase)) / 1000 * SR
+        idx = (np.arange(n) - d) % n
+        wet = np.interp(idx, np.arange(n), src, period=n)
+        out.append(src * (1 - mix * 0.5) + wet * mix)
+    return out[0], out[1]
+
+
+def expressive_lead(T, bus, notes, pcs_fn, cut=4200, g=1.0, duet=True, octave_ghost=True):
+    rng = np.random.default_rng(len(notes) * 7 + int(T.bpm))
+    lead = humanize(notes, rng, T.step)
+    main = _voice(T, lead, cut, rng)
+    L = main * 0.93
+    R = main * 0.75  # main voice slightly left
+    if duet:
+        harm = [(st + rng.normal(0.012, 0.004) / T.step, ln, third_below(m, pcs_fn(st)), ac * 0.85, sl)
+                for st, ln, m, ac, sl in lead]
+        h = _voice(T, harm, cut * 0.75, rng, scoop=0.3, vib_depth=0.16, soft=True) * 0.62
+        L += h * 0.45
+        R += h * 1.0  # duet partner on the right
+    if octave_ghost:
+        gh = [(st + 0.02 / T.step, ln, m + 12, ac, sl) for st, ln, m, ac, sl in lead]
+        o = _voice(T, gh, cut * 1.2, rng, scoop=0.2, vib_depth=0.1) * 0.16
+        L += o * 0.9
+        R += o * 0.9
+    L, R = ensemble(L, R)
+    T.add_full(bus, L * g, R * g)
+
+
+def hoover_duet(T, K, notes, pcs, rng=None):
+    """Hoover melody played by two humanised players: melody + third below."""
+    rng = rng or np.random.default_rng(int(T.bpm) + len(notes))
+    for st, ln, m, gain in notes:
+        j = rng.normal(0, 0.006) / T.step
+        T.add("hoover", K.hoover(m, ln * T.step), st + j, gain * rng.uniform(0.85, 1.0), -0.3)
+        T.add("hoover", K.hoover(third_below(m, pcs), ln * T.step), st + j + 0.015 / T.step,
+              gain * 0.5, 0.4)
+
+
+# ---------------------------------------------------------------- synth piano lead
+
+def synth_piano_note(K, midi, length, bright=1.0, detune=0.0):
+    t = K.t(length)
+    f = hz(midi) * (1 + detune)
+    # FM tine body
+    tine = np.sin(2 * np.pi * f * t + 1.6 * np.exp(-t * 8) * np.sin(2 * np.pi * f * t))
+    tine += 0.3 * np.sin(2 * np.pi * 2 * f * t) * np.exp(-t * 5)
+    # bright saw layer with a fast filter decay (the 'synth' in synth piano)
+    saw = (2 * ((f * 1.003 * t) % 1) - 1) + (2 * ((f * 0.997 * t + 0.4) % 1) - 1)
+    cut = 500 + 6500 * bright * np.exp(-t * 7)
+    saw = tvf(saw * 0.5, cut, 0.8)
+    hammer = bp(K.nz(len(t)), 2000, 6000) * np.exp(-t * 400) * 0.25
+    amp = np.minimum(t / 0.002, 1) * (0.25 + 0.75 * np.exp(-t * 3.2)) * np.exp(-t * 0.8)
+    rel = int(0.08 * SR)
+    amp[-rel:] *= np.linspace(1, 0, rel)
+    return (tine * 0.55 + saw * 0.45 + hammer) * amp * 0.3
+
+
+def piano_lead(T, K, bus, notes, pcs_fn=None, cut=None, g=1.0):
+    """Melody as a driving synth piano: exact pitch, octave-doubled, long notes re-struck 3-3-2."""
+    rng = np.random.default_rng(int(T.bpm) + len(notes))
+    restrike = [0, 3, 6, 8, 11, 14]
+    for st, ln, m, ac, sl in notes:
+        hits_ = [h for h in restrike if h < ln - 0.5] if ln >= 4 else [0]
+        for i, h in enumerate(hits_):
+            nxt = hits_[i + 1] if i + 1 < len(hits_) else ln
+            dur = min((nxt - h) * T.step + 0.25, 1.2)
+            vel = (1.0 if i == 0 else 0.68) * rng.uniform(0.9, 1.0)
+            j = rng.normal(0, 0.003) / T.step
+            for mm, gg in ((m + 12, 1.0), (m, 0.7)):  # octaves, melody up above the chords
+                for dt, pan in ((-0.0025, -0.35), (0.0025, 0.35)):
+                    T.add(bus, synth_piano_note(K, mm, dur, 1.0 if i == 0 else 0.7, dt), st + h + j,
+                          g * vel * gg * 0.75, pan)
+
+
+# ---------------------------------------------------------------- electric violin & guitar
+
+def e_violin_note(K, midi, length, bright=1.0, detune=0.0, attack=0.018, bow_noise=1.0):
+    """Electric violin: bowed saw through body resonances, quick marcato bow attack, light late vibrato."""
+    t = K.t(length)
+    f0 = hz(midi) * (1 + detune)
+    vib = 0.11 * np.sin(2 * np.pi * 5.6 * t) * np.clip((t - 0.22) / 0.25, 0, 1)  # semitones, only on held notes
+    ph = np.cumsum(f0 * 2 ** (vib / 12)) / SR
+    x = (2 * (ph % 1) - 1) + 0.5 * (2 * ((ph * 1.0025 + 0.3) % 1) - 1)
+    bow = bp(K.nz(len(t)), 2500, 9000) * 0.04 * bow_noise * (0.4 + 0.6 * np.exp(-t * 20))
+    x = x + bow
+    body = (bp(x, 250, 320) * 0.8 + bp(x, 450, 600) * 1.0 + bp(x, 900, 1300) * 0.9 + bp(x, 2400, 3400) * 1.1
+            + bp(x, 4000, 6500) * 0.4 * bright)
+    body = np.tanh(body * 2.2) * 0.6  # 'electric' pickup + preamp grit
+    amp = np.minimum(t / attack, 1) * (0.8 + 0.2 * np.exp(-t * 6))
+    rel = min(int(0.1 * SR), len(t))
+    amp[-rel:] *= np.linspace(1, 0, rel)
+    return body * amp * 0.5
+
+
+def _ks(f, length, rng, decay=0.996, pick_bright=6000):
+    """Karplus-Strong plucked string, block-vectorised, then resampled to exact pitch."""
+    n = int(length * SR)
+    N = max(int(SR / f), 2)
+    y = np.zeros(n + N + 2)
+    burst = lp(rng.standard_normal(N), pick_bright)
+    y[:N] = burst
+    i = N
+    while i < len(y):
+        prev = y[i - N:i]
+        sh = np.concatenate([[y[i - N - 1] if i - N - 1 >= 0 else 0.0], y[i - N:i - 1]])
+        blk = decay * 0.5 * (prev + sh)
+        k = min(N, len(y) - i)
+        y[i:i + k] = blk[:k]
+        i += N
+    actual = SR / (N + 0.5)
+    ratio = f / actual  # retune to the exact pitch
+    pos = np.arange(n) * ratio
+    return np.interp(pos, np.arange(len(y)), y)
+
+
+def e_guitar_note(K, midi, length, bright=1.0, detune=0.0):
+    """Overdriven electric guitar lead: plucked string -> distortion -> cab."""
+    f = hz(midi) * (1 + detune)
+    x = _ks(f, length, K.rng, 0.9985, 3500 + 3000 * bright)
+    x = x / (np.abs(x).max() + 1e-9)
+    x = hp(x, 120)
+    x = np.tanh(x * 9)  # overdrive gives sustain
+    x = lp(x, 4200, 4)  # cab
+    x = x + 0.25 * bp(x, 1500, 3000)  # mid bite
+    t = K.t(length)
+    amp = np.minimum(t / 0.002, 1) * (0.7 + 0.3 * np.exp(-t * 4))
+    rel = min(int(0.06 * SR), len(t))
+    amp[-rel:] *= np.linspace(1, 0, rel)
+    return x * amp * 0.21
+
+
+def string_lead(T, K, bus, notes, kind="violin", g=1.0):
+    """Same pitch/octave/re-strike texture as the piano lead, played on electric violin or guitar."""
+    fn = e_violin_note if kind == "violin" else e_guitar_note
+    T.lead_kind = kind
+    g = g * (0.55 if kind == "violin" else 0.7)  # sit ~8 dB under the mix, like the piano did
+    g = g * 0.3  # melody prominence reduced by 70%
+    rng = np.random.default_rng(int(T.bpm) + len(notes))
+    restrike = [0, 3, 6, 8, 11, 14]
+    for st, ln, m, ac, sl in notes:
+        hits_ = [h for h in restrike if h < ln - 0.5] if ln >= 4 else [0]
+        for i, h in enumerate(hits_):
+            nxt = hits_[i + 1] if i + 1 < len(hits_) else ln
+            dur = min((nxt - h) * T.step + (0.12 if kind == "violin" else 0.2), 1.4)
+            vel = (1.0 if i == 0 else 0.72) * rng.uniform(0.9, 1.0)
+            j = rng.normal(0, 0.003) / T.step
+            for mm, gg in ((m + 12, 1.0), (m, 0.7)):
+                for dt, pan in ((-0.0025, -0.35), (0.0025, 0.35)):
+                    T.add(bus, fn(K, mm, dur, 1.0 if i == 0 else 0.8, dt), st + h + j, g * vel * gg * 0.75, pan)
+
+
+def texture_lead(T, kind, bus="lead", fuzz_amt=1.0):
+    """Saturation + chorus on the melody bus (reverb and echo are added at mix time)."""
+    if bus not in T.buses:
+        return
+    L, R = T.buses[bus]
+    pk = max(np.abs(L).max(), np.abs(R).max()) + 1e-9
+    drive = 3.5 if kind == "violin" else 2.2
+    sat = lambda x: np.tanh(x / pk * drive) / np.tanh(drive) * pk
+    L2, R2 = sat(L), sat(R)
+    # add a little crunchy edge (high-passed fuzz) on top of the warm saturation
+    fuzz = lambda x: hp(np.tanh(x / pk * 8) * pk, 1500) * 0.18 * fuzz_amt
+    L2, R2 = L2 + fuzz(L), R2 + fuzz(R)
+    L2, R2 = ensemble(L2, R2, 3.5, 12.0, 0.5)
+    # keep the melody at the level you set: match the dry bus loudness, minus room for the reverb/echo tails
+    r0 = np.sqrt((L ** 2 + R ** 2).mean())
+    r1 = np.sqrt((L2 ** 2 + R2 ** 2).mean()) + 1e-12
+    k = r0 / r1 * 0.8
+    T.buses[bus] = [L2 * k, R2 * k]

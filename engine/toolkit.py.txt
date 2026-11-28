@@ -1,0 +1,343 @@
+"""Odd Pixel Sound Engine — toolkit: generic composing helpers (patterns, keys, lines, break engine, chord voicings,
+keys/bass/guitar voices, mix moves). Tools only: no compositions live in the engine.
+
+  Key(root, mode)        scale-degree helper: k(degree, octave) -> midi, k.triad(d), k.pcs
+  hits / drum / roll     step-pattern drums ("X..x....X...x..."), snare rolls
+  phrase / mono_lead     note phrases on a bus, glide mono-synth line
+  Break                  synthesized breakbeat engine (slices, chops, half-time)
+  reese_line / sub_line  whole-loop bass lines
+  airtime / corkscrew / bus_sweep / pitch_dive     arrangement & mix moves
+  voicing / rhodes / funk_bass / wah_chord / horn_stab / vibes / conga / jazz_ride / tremolo / piano
+"""
+import numpy as np
+from core import Track, Kit, SR, hz, lp, hp, bp, tvf, wave, ph_from_f, dist, fold, adsr
+from expressive import _ks
+
+
+
+SC = {"minor": [0, 2, 3, 5, 7, 8, 10], "phrygian": [0, 1, 3, 5, 7, 8, 10],
+      "harmonic": [0, 2, 3, 5, 7, 8, 11], "dorian": [0, 2, 3, 5, 7, 9, 10]}
+
+
+class Key:
+    def __init__(self, root, mode):
+        self.root, self.sc = root, SC[mode]
+
+    def __call__(self, d, octave=0):
+        o, i = divmod(d, 7)
+        return self.root + self.sc[i] + 12 * (o + octave)
+
+    def triad(self, d, octave=0, ext=()):
+        return [self(d + k, octave) for k in (0, 2, 4) + tuple(ext)]
+
+
+def hits(pattern):
+    """'x..x' -> steps; letters allow accents: X=1.0 x=0.7 o=0.35"""
+    out = []
+    for i, c in enumerate(pattern.replace(" ", "")):
+        if c in "Xxo":
+            out.append((i, {"X": 1.0, "x": 0.7, "o": 0.35}[c]))
+    return out
+
+
+def drum(T, sound, pattern, bar, g=1.0, pan=0.0, bus="drums", kick=False):
+    for st, v in hits(pattern):
+        if kick:
+            T.kick(sound, bar * 16 + st, g * v, bus)
+        else:
+            T.add(bus, sound, bar * 16 + st, g * v, pan)
+
+
+def phrase(T, bus, fn, notes, bar0, g=1.0, pan=0.0):
+    """notes: list of (step, len, midi)."""
+    for st, ln, m in notes:
+        T.add(bus, fn(m, ln * T.step), bar0 * 16 + st, g, pan)
+
+
+def roll(T, sound, bar, bars=2, bus="drums", g0=0.3, g1=1.0):
+    total = bars * 16
+    for i in range(total):
+        div = 4 if i < total // 2 else (2 if i < total * 3 // 4 else 1)
+        if i % div == 0:
+            T.add(bus, sound, bar * 16 + i, g0 + (g1 - g0) * i / total)
+
+
+def mono_lead(T, bus, notes, shape="saw", cut=5000, detune=0.008, octave_layer=0.0, glide=0.05, g=1.0, q=0.9,
+              vib=True, drive=1.0):
+    x, gate, acc, onset, f = T.line(notes, shape, detune=detune, glide=glide, octave_layer=octave_layer,
+                                    a=0.004, r=0.04)
+    if vib:
+        t = np.arange(T.n) / SR
+        # delayed vibrato via a short phase wobble added after the fact (cheap): amplitude tremor
+        x = x * (1 + 0.04 * np.sin(2 * np.pi * 5.5 * t) * np.minimum(onset / 0.35, 1))
+    y = tvf(x, cut, q)
+    if drive != 1.0:
+        y = dist(y, drive)
+    T.add_full(bus, y * gate * 0.22 * g)
+
+
+class Break:
+    """Render a 2-bar breakbeat to audio, then play 16th-note slices of it."""
+
+    def __init__(self, T, K, tune=1.0, swing=0.0, flavour=0):
+        self.T, self.K = T, K
+        st = T.step
+        n = int(32 * st * SR) + int(0.6 * SR)
+        self.buf = np.zeros(n)
+        kick = K.kick(52 * tune, 120, 9, 1.8, 0.45, 0.4)
+        snr = K.snare(220 * tune, 15, 12000, 0.55, 0.3)
+        gh = K.snare(250 * tune, 32, 9000, 0.2, 0.12)
+        hat = K.hat(0.04, 90, 0.22)
+        ride = K.ride()
+        pats = [
+            # classic funky 2-bar break
+            [(0, kick, 1), (2, kick, .8), (4, snr, 1), (7, gh, .5), (9, gh, .4), (10, kick, .9), (12, snr, 1),
+             (15, gh, .5), (16, kick, 1), (18, kick, .7), (20, snr, 1), (23, gh, .5), (25, snr, .6),
+             (26, kick, .8), (28, snr, .9), (30, gh, .6), (31, snr, .5)],
+            # tighter, punchier break
+            [(0, kick, 1), (3, kick, .6), (4, snr, 1), (6, gh, .4), (8, kick, .7), (10, kick, .9), (12, snr, 1),
+             (14, gh, .5), (16, kick, 1), (19, gh, .4), (20, snr, 1), (22, kick, .8), (24, kick, .6),
+             (27, gh, .5), (28, snr, 1), (29, gh, .4), (31, gh, .6)],
+            # rolling, ghost-heavy break
+            [(0, kick, 1), (4, snr, 1), (5, gh, .4), (7, gh, .5), (8, kick, .6), (10, kick, 1), (11, gh, .4),
+             (12, snr, 1), (13, gh, .4), (15, gh, .5), (16, kick, 1), (17, kick, .5), (20, snr, 1), (22, gh, .5),
+             (23, gh, .4), (26, kick, .9), (28, snr, 1), (30, gh, .5), (31, gh, .6)],
+        ]
+        self.kick_steps = set()
+        for s, snd, g in pats[flavour % len(pats)]:
+            off = int((s * st + (swing * st if s % 2 else 0)) * SR)
+            self.buf[off:off + len(snd)] += snd * g
+            if snd is kick:
+                self.kick_steps.add(s)
+        for s in range(32):
+            off = int((s * st + (swing * st if s % 2 else 0)) * SR)
+            self.buf[off:off + len(hat)] += hat * (0.35 if s % 2 else 0.2)
+        self.slen = int(st * SR)
+
+    def slice(self, idx, pitch=1.0, rev=False, length=1.0):
+        a = (idx % 32) * self.slen
+        need = int(self.slen * length * 1.25 * pitch) + 2
+        x = self.buf[a:a + need]
+        if pitch != 1.0:
+            pos = np.arange(0, len(x) - 1, pitch)
+            x = np.interp(pos, np.arange(len(x)), x)
+        x = x[: int(self.slen * length * 1.25)]
+        if rev:
+            x = x[::-1]
+        f = min(int(0.003 * SR), len(x) // 2)
+        if f:
+            x = x.copy()
+            x[:f] *= np.linspace(0, 1, f)
+            x[-f:] *= np.linspace(1, 0, f)
+        return x
+
+    def play(self, bar, seq, g=1.0, bus="breaks", pan=0.0):
+        """seq: 16 entries; int = slice index, None = rest,
+        tuple (idx, pitch, rev) for mangled slices."""
+        for i, s in enumerate(seq):
+            if s is None:
+                continue
+            if isinstance(s, (int, np.integer)):
+                idx, pitch, rev = int(s), 1.0, False
+            else:
+                s = tuple(s)
+                idx, pitch, rev = s[0], (s[1] if len(s) > 1 else 1.0), (s[2] if len(s) > 2 else False)
+            self.T.add(bus, self.slice(idx, pitch, rev), bar * 16 + i, g, pan)
+            if idx % 32 in self.kick_steps and pitch >= 0.9 and not rev:
+                self.T.kicks.append(self.T.smp(bar * 16 + i))
+
+    # sequence helpers
+    @staticmethod
+    def straight(bar):
+        o = (bar % 2) * 16
+        return [o + i for i in range(16)]
+
+    @staticmethod
+    def chop(bar, rng, amount=0.3):
+        base = Break.straight(bar)
+        out = []
+        for i, s in enumerate(base):
+            r = rng.random()
+            if r < amount * 0.4:
+                out.append(int(rng.choice([0, 4, 12, 16, 20, 28, 10, 26])))
+            elif r < amount * 0.6 and i > 0:
+                out.append(out[-1])  # stutter
+            else:
+                out.append(s)
+        return out
+
+    @staticmethod
+    def stutter_fill(src=12, pitch_up=True):
+        out = []
+        for i in range(16):
+            p = 1.0 + (0.03 * i if pitch_up else 0)
+            out.append((src, p, False))
+        return out
+
+    @staticmethod
+    def halftime(bar):
+        # kick on 1, snare on 3, slowed hats from slices
+        return [0, None, 1, None, 2, None, 3, None, 12, None, 13, None, 14, None, 15, None]
+
+
+def piano(K, notes, length):
+    t = K.t(length)
+    x = np.zeros(len(t))
+    for m in notes:
+        f = hz(m)
+        mod = 1.1 * np.exp(-t * 7) * np.sin(2 * np.pi * f * t)
+        x += np.sin(2 * np.pi * f * t + mod) + 0.25 * np.sin(2 * np.pi * f * 2.002 * t) * np.exp(-t * 4)
+    return x / len(notes) * adsr(len(t), 0.002, 0.5, 0.35, 0.08) * np.exp(-t * 1.2) * 0.45
+
+
+def airtime(T, step0, step1, keep=("fx",)):
+    """Silence everything except `keep` buses for a moment of weightlessness."""
+    a, b = T.smp(step0), T.smp(step1)
+    fade = int(0.006 * SR)
+    for name, (L, R) in T.buses.items():
+        if name in keep:
+            continue
+        for ch in (L, R):
+            ch[a:b] = 0
+            ch[max(a - fade, 0):a] *= np.linspace(1, 0, min(fade, a))
+            ch[b:b + fade] *= np.linspace(0, 1, fade)[: len(ch[b:b + fade])]
+
+
+def corkscrew(T, name, bar, bars, turns=4):
+    """Spin a bus around the stereo field."""
+    L, R = T.bus(name)
+    a, b = T.smp(bar * 16), T.smp((bar + bars) * 16) or T.n
+    t = np.arange(b - a) / (b - a)
+    p = np.sin(2 * np.pi * turns * t)
+    mono = (L[a:b] + R[a:b]) * 0.5
+    L[a:b] = mono * np.sqrt((1 - p) / 2) * 1.414
+    R[a:b] = mono * np.sqrt((1 + p) / 2) * 1.414
+
+
+def bus_sweep(T, name, bar, bars, f0, f1, q=1.2):
+    L, R = T.bus(name)
+    a = T.smp(bar * 16)
+    b = T.smp((bar + bars) * 16) or T.n
+    cut = np.geomspace(f0, f1, b - a)
+    L[a:b] = tvf(L[a:b], cut, q)
+    R[a:b] = tvf(R[a:b], cut, q)
+
+
+def pitch_dive(K, length, f0=1200, f1=40):
+    t = K.t(length)
+    f = f0 * (f1 / f0) ** (t / length)
+    x = wave(ph_from_f(f), "saw") + wave(ph_from_f(f * 1.01), "square") * 0.5
+    return np.tanh(lp(x, 4000) * 2) * np.exp(-t * 1.5) * 0.25
+
+
+def reese_line(T, notes, cut=900, lfo_beats=2.0, q=2.0, gain=0.3):
+    x, gate, acc, onset, f = T.line(notes, "saw", detune=0.009, glide=0.05)
+    t = np.arange(T.n) / SR
+    lfo = 0.5 + 0.5 * np.sin(2 * np.pi * t / (4 * T.step * lfo_beats))
+    y = tvf(x, cut * (0.5 + lfo), q)
+    return np.tanh(y * 1.8) * gate * gain
+
+
+def sub_line(T, notes, gain=0.5):
+    x, g, *_ = T.line([(s, l, m - 12, a, sl) for s, l, m, a, sl in notes], "sine", glide=0.06)
+    return np.tanh(x * 1.4) * g * gain
+
+
+Q = {"m9": [0, 3, 7, 10, 14], "m11": [0, 3, 10, 14, 17], "13": [0, 4, 10, 14, 21], "7#9": [0, 4, 10, 15],
+     "maj7": [0, 4, 7, 11, 14], "m7b5": [0, 3, 6, 10], "m7": [0, 3, 7, 10], "7": [0, 4, 7, 10]}
+
+
+def voicing(root, q, center=64):
+    """Place chord tones close to `center` (smooth comping register)."""
+    out = []
+    for iv in Q[q][1:]:
+        m = root + iv
+        while m < center - 6:
+            m += 12
+        while m > center + 7:
+            m -= 12
+        out.append(m)
+    return sorted(set(out))
+
+
+def rhodes(K, notes, length, vel=0.8):
+    t = K.t(length)
+    x = np.zeros(len(t))
+    for m in np.atleast_1d(notes):
+        f = hz(m)
+        idx = (0.6 + 1.6 * vel) * np.exp(-t * 7) + 0.25  # 'bark' on harder hits
+        x += np.sin(2 * np.pi * f * t + idx * np.sin(2 * np.pi * f * t))
+        x += 0.12 * np.sin(2 * np.pi * f * 14.0 * t) * np.exp(-t * 40)  # tine click
+    amp = np.minimum(t / 0.002, 1) * (0.35 + 0.65 * np.exp(-t * 1.4))
+    rel = min(int(0.08 * SR), len(t))
+    amp[-rel:] *= np.linspace(1, 0, rel)
+    return x / max(len(np.atleast_1d(notes)), 1) * amp * 0.35
+
+
+def tremolo(T, bus, rate=4.5, depth=0.3):
+    """Rhodes-style stereo auto-pan; whole cycles per loop so it stays seamless."""
+    L, R = T.bus(bus)
+    dur = T.n / SR
+    r = max(1, round(rate * dur)) / dur
+    s = np.sin(2 * np.pi * r * np.arange(T.n) / SR)
+    L *= 1 + depth * s
+    R *= 1 - depth * s
+
+
+def funk_bass(K, m, length, ghost=False):
+    t = K.t(length)
+    f = hz(m)
+    x = (2 * ((f * t) % 1) - 1) * 0.6 + np.where((f * t) % 1 < 0.5, 0.4, -0.4)
+    cut = 250 + (900 if ghost else 2600) * np.exp(-t * 22)
+    x = tvf(x, cut, 1.4)
+    x = x + 0.7 * np.sin(2 * np.pi * f * t)
+    amp = np.minimum(t / 0.002, 1) * (0.55 + 0.45 * np.exp(-t * 12))
+    rel = min(int(0.03 * SR), len(t))
+    amp[-rel:] *= np.linspace(1, 0, rel)
+    return np.tanh(x * 1.4) * amp * (0.18 if ghost else 0.42)
+
+
+def wah_chord(K, notes, length):
+    """Clean funk guitar 'chick' with an envelope wah."""
+    t = K.t(length)
+    x = np.zeros(len(t))
+    for m in notes:
+        x += _ks(hz(m), length, K.rng, 0.996, 5000)[: len(t)]
+    x = np.tanh(x / (np.abs(x).max() + 1e-9) * 2.0)
+    wah = 450 + 1900 * np.exp(-t * 18) * np.minimum(t / 0.01, 1)
+    x = tvf(x, wah, 3.5, "band") * 1.6 + hp(x, 900) * 0.25
+    amp = np.exp(-t * 14) * np.minimum(t / 0.001, 1)
+    return x * amp * 0.3
+
+
+def horn_stab(K, notes, length, bright=1.0):
+    y = K.brass(notes, length, bright)
+    t = K.t(length)
+    return np.asarray(y) * np.exp(-np.maximum(t - 0.08, 0) * 6)  # punchy, short
+
+
+def vibes(K, m, length):
+    t = K.t(length)
+    f = hz(m)
+    x = np.sin(2 * np.pi * f * t + 1.0 * np.exp(-t * 9) * np.sin(2 * np.pi * f * 4.0 * t))
+    x += 0.25 * np.sin(2 * np.pi * f * 3.98 * t) * np.exp(-t * 6)
+    motor = 1 + 0.35 * np.sin(2 * np.pi * 6.0 * t)
+    return x * np.exp(-t * 2.2) * np.minimum(t / 0.002, 1) * motor * 0.2
+
+
+def conga(K, high=True):
+    t = K.t(0.35)
+    f0 = 330 if high else 220
+    body = np.sin(2 * np.pi * np.cumsum(f0 * (1 + 0.25 * np.exp(-t * 40))) / SR) * np.exp(-t * 14)
+    slap = bp(K.nz(len(t)), 1500, 5000) * np.exp(-t * 120) * 0.4
+    return (body + slap) * 0.35
+
+
+def jazz_ride(T, K, bar, g=0.6):
+    """Swung ride: quarters plus triplet skip notes on 2 and 4."""
+    ride = K.ride()
+    for st in (0, 4, 8, 12):
+        T.add("drums", ride, bar * 16 + st, g, -0.35)
+    for st in (6.67, 14.67):
+        T.add("drums", ride, bar * 16 + st, g * 0.6, -0.35)
+

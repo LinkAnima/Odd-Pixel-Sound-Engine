@@ -1,0 +1,945 @@
+"""Odd Pixel Sound Engine — effects rack (v5).
+
+Every effect here is *loop-safe*: it treats the buffer as circular (frequency-domain processing, wrapped delay
+lines, or a pre-roll taken from the end of the loop), so a seamless loop stays seamless after processing.
+
+Two ways to use them:
+  1. directly on arrays:          L, R = fx.chorus(L, R)
+  2. as Track inserts per bus:    T.insert("lead", fx.ins(fx.phaser, rate=0.3), fx.ins(fx.widen, amount=1.4))
+     or render(..., inserts={"pads": [fx.ins(fx.plate, mix=0.3)]}, master_fx=[fx.mfx(fx.glue, ...)])
+Functions taking (L, R) are stereo; functions taking x are mono (use fx.both(fn) to run one on L and R).
+"""
+import numpy as np
+from scipy.signal import butter, sosfilt, freqz, resample_poly
+from scipy.ndimage import maximum_filter1d
+from core import SR, tvf, rbj_eq, circ_eq, hz
+
+
+# ------------------------------------------------------------------ plumbing
+
+def ins(fn, *a, **kw):
+    """Wrap a stereo fx(L, R, ...) as a Track insert: fn(L, R, track)."""
+    def w(L, R, T=None):
+        if "T" in fn.__code__.co_varnames[:fn.__code__.co_argcount] and "T" not in kw:
+            return fn(L, R, *a, T=T, **kw)
+        return fn(L, R, *a, **kw)
+    w.__name__ = f"ins_{fn.__name__}"
+    return w
+
+
+def mfx(fn, *a, **kw):
+    """Wrap a stereo fx(L, R, ...) for render(master_fx=[...])."""
+    return lambda L, R: fn(L, R, *a, **kw)
+
+
+def both(fn):
+    """Turn a mono fx(x, ...) into a stereo fx(L, R, ...)."""
+    def w(L, R, *a, **kw):
+        return fn(L, *a, **kw), fn(R, *a, **kw)
+    w.__name__ = fn.__name__
+    return w
+
+
+def circular(fn, x, pre=None):
+    """Run a stateful (IIR / envelope) process circularly: warm it up on the loop's tail first."""
+    pre = int(min(len(x), pre if pre is not None else 0.5 * SR))
+    return fn(np.concatenate([x[len(x) - pre:], x]))[pre:]
+
+
+def db(x):
+    return 20 * np.log10(np.maximum(np.abs(x), 1e-12))
+
+
+def undb(d):
+    return 10 ** (np.asarray(d, float) / 20)
+
+
+def onepole_env(level, att, rel, block):
+    """Asymmetric attack/release follower on a block-rate signal (python loop on ~SR/block points)."""
+    a = np.exp(-block / (max(att, 1e-5) * SR))
+    r = np.exp(-block / (max(rel, 1e-5) * SR))
+    out = np.empty_like(level)
+    e = level[0]
+    for i, v in enumerate(level):
+        k = a if v > e else r
+        e = v + k * (e - v)
+        out[i] = e
+    return out
+
+
+def _block_level(x, block, mode="peak"):
+    n = len(x) // block * block
+    xb = np.abs(x[:n]).reshape(-1, block)
+    lv = xb.max(1) if mode == "peak" else np.sqrt((xb ** 2).mean(1))
+    if n < len(x):
+        tail = np.abs(x[n:])
+        lv = np.append(lv, tail.max() if mode == "peak" else np.sqrt((tail ** 2).mean()))
+    return lv
+
+
+def _upsample_env(env, block, n):
+    pos = (np.arange(n) + 0.5) / block - 0.5
+    return np.interp(pos, np.arange(len(env)), env)
+
+
+# ------------------------------------------------------------------ EQ / filters
+
+def eq(L, R, bands):
+    """Parametric EQ, exact & seamless. bands: [(kind, freq, gain_db, q)], kind in
+    peak | lowshelf | highshelf | notch | lp | hp | band | allpass."""
+    return circ_eq(L, bands), circ_eq(R, bands)
+
+
+def tilt(L, R, db_per_oct=1.0, pivot=1000):
+    """Spectral tilt (+ = brighter) around a pivot frequency."""
+    n = len(L)
+    f = np.maximum(np.fft.rfftfreq(n, 1 / SR), 10)
+    g = undb(db_per_oct * np.log2(f / pivot))
+    return np.fft.irfft(np.fft.rfft(L) * g, n), np.fft.irfft(np.fft.rfft(R) * g, n)
+
+
+def linear_phase_split(x, xovers):
+    """Split into len(xovers)+1 bands with complementary (perfect-sum) linear-phase crossovers."""
+    n = len(x)
+    f = np.fft.rfftfreq(n, 1 / SR)
+    X = np.fft.rfft(x)
+    lows = [1 / (1 + (f / fc) ** 8) for fc in xovers]  # smooth 48 dB/oct-ish magnitude
+    bands, prev = [], np.zeros_like(f)
+    for lo in lows:
+        bands.append(lo - prev)
+        prev = lo
+    bands.append(1 - prev)
+    return [np.fft.irfft(X * m, n) for m in bands]
+
+
+def comb(x, delay_ms, fb=0.6, mix=0.5):
+    """Circular feedback comb filter (metallic resonance) via its exact frequency response."""
+    n = len(x)
+    d = delay_ms / 1000
+    f = np.fft.rfftfreq(n, 1 / SR)
+    H = 1 / (1 - fb * np.exp(-2j * np.pi * f * d))
+    wet = np.fft.irfft(np.fft.rfft(x) * H, n) * (1 - abs(fb))
+    return x * (1 - mix) + wet * mix
+
+
+def resonator(x, midi_notes, q=60, mix=0.5):
+    """Tuned resonant bank: make any noise/drum ring at chord pitches (seamless)."""
+    bands = [("band", float(hz(m)), 0, q) for m in np.atleast_1d(midi_notes)]
+    wet = sum(circ_eq(x, [b]) for b in bands) / max(len(bands), 1) * np.sqrt(q) * 0.5
+    return x * (1 - mix) + wet * mix
+
+
+# ------------------------------------------------------------------ dynamics
+
+def compressor(L, R, thresh=-18.0, ratio=4.0, attack=0.005, release=0.12, knee=6.0, makeup=0.0, key=None,
+               link=True, mode="peak", mix=1.0, block=32):
+    """Feed-forward compressor, loop-safe. key: optional (keyL, keyR) or mono array to sidechain from."""
+    n = len(L)
+    if key is None:
+        kL, kR = L, R
+    elif isinstance(key, tuple):
+        kL, kR = key
+    else:
+        kL = kR = key
+    det = [np.maximum(np.abs(kL), np.abs(kR))] if link else [np.abs(kL), np.abs(kR)]
+    out = []
+    for i, d in enumerate(det):
+        lv = _block_level(d, block, mode)
+        pre = min(len(lv), int(SR / block))  # 1 s of warm-up from the loop end
+        lv2 = np.concatenate([lv[len(lv) - pre:], lv])
+        x = db(lv2)
+        over = x - thresh
+        gr = np.where(over <= -knee / 2, 0.0,
+                      np.where(over >= knee / 2, over * (1 - 1 / ratio),
+                               (1 - 1 / ratio) * (over + knee / 2) ** 2 / (2 * max(knee, 1e-6))))
+        g = onepole_env(gr, attack, release, block)[pre:]
+        out.append(undb(-_upsample_env(g, block, n) + makeup))
+    gL = out[0]
+    gR = out[0] if link else out[1]
+    return L * (1 - mix) + L * gL * mix, R * (1 - mix) + R * gR * mix
+
+
+def glue(L, R, thresh=-14.0, ratio=2.0, attack=0.01, release=0.2, makeup=1.5, mix=1.0):
+    """Gentle bus-glue compression (SSL-style settings)."""
+    return compressor(L, R, thresh, ratio, attack, release, 8.0, makeup, mode="rms", mix=mix)
+
+
+def multiband(L, R, xovers=(150, 2500), settings=((-20, 3, 0.02, 0.2), (-18, 2.5, 0.01, 0.12),
+                                                  (-22, 3, 0.003, 0.08)), makeup=(0, 0, 0)):
+    """Multiband compressor with perfect-sum crossovers. settings per band: (thresh, ratio, attack, release)."""
+    bl, br = linear_phase_split(L, xovers), linear_phase_split(R, xovers)
+    oL, oR = np.zeros(len(L)), np.zeros(len(R))
+    for i, (a, b) in enumerate(zip(bl, br)):
+        th, ra, at, re = settings[i]
+        ca, cb = compressor(a, b, th, ra, at, re, 6.0, makeup[i] if i < len(makeup) else 0)
+        oL += ca
+        oR += cb
+    return oL, oR
+
+
+def limiter(L, R, ceiling=-0.8, lookahead=0.004, release=0.06, oversample=True):
+    """Brickwall look-ahead limiter (circular). oversample=True estimates inter-sample (true) peaks."""
+    n = len(L)
+    lin = undb(ceiling)
+    pk = np.maximum(np.abs(L), np.abs(R))
+    if oversample:
+        up = np.maximum(np.abs(resample_poly(np.concatenate([L[-64:], L, L[:64]]), 4, 1)),
+                        np.abs(resample_poly(np.concatenate([R[-64:], R, R[:64]]), 4, 1)))
+        up = up[256:256 + 4 * n].reshape(n, 4).max(1)
+        pk = np.maximum(pk, up)
+    la = max(int(lookahead * SR), 1)
+    need = np.maximum(pk / lin, 1.0)
+    need = maximum_filter1d(need, size=2 * la + 1, mode="wrap")  # look ahead and behind
+    g = 1 / need
+    # smooth: instant attack (already covered by look-ahead window), exponential release
+    block = 16
+    gb = g[: n // block * block].reshape(-1, block).min(1)
+    pre = min(len(gb), int(SR / block))
+    gb2 = np.concatenate([gb[len(gb) - pre:], gb])
+    sm = -onepole_env(-gb2, 1e-5, release, block)[pre:]
+    gs = np.minimum(_upsample_env(sm, block, n), g) if len(sm) else g
+    return np.clip(L * gs, -lin, lin), np.clip(R * gs, -lin, lin)
+
+
+def gate(L, R, thresh=-40.0, attack=0.001, release=0.05, floor=-80.0):
+    """Noise gate (for tightening tails / creating gated-verb effects)."""
+    n = len(L)
+    lv = db(_block_level(np.maximum(np.abs(L), np.abs(R)), 32))
+    target = np.where(lv > thresh, 0.0, floor)
+    g = undb(_upsample_env(onepole_env(target, attack, release, 32), 32, n))
+    return L * g, R * g
+
+
+def transient(L, R, attack=3.0, sustain=0.0):
+    """Transient shaper: attack/sustain in dB (+ = more)."""
+    n = len(L)
+    m = np.maximum(np.abs(L), np.abs(R))
+    lv = _block_level(m, 16)
+    fast = onepole_env(lv, 0.0005, 0.02, 16)
+    slow = onepole_env(lv, 0.02, 0.2, 16)
+    d = np.clip((fast - slow) / (slow + 1e-6), 0, 4)
+    g = undb(_upsample_env(np.clip(d, 0, 1) * attack + (1 - np.clip(d, 0, 1)) * sustain, 16, n))
+    return L * g, R * g
+
+
+def duck(L, R, key, depth=0.6, attack=0.003, release=0.15):
+    """Duck any stereo signal by another signal's envelope (e.g. pads under the lead)."""
+    k = np.abs(key) if np.ndim(key) == 1 else np.maximum(np.abs(key[0]), np.abs(key[1]))
+    lv = _block_level(k, 32)
+    e = onepole_env(lv / (lv.max() + 1e-9), attack, release, 32)
+    g = 1 - depth * _upsample_env(e, 32, len(L))
+    return L * g, R * g
+
+
+# ------------------------------------------------------------------ saturation / lo-fi
+
+def saturate(L, R, drive=2.0, mix=1.0, kind="tanh", bias=0.0):
+    """kind: tanh | tube (asymmetric, even harmonics) | hard | fold | diode."""
+    def s(x):
+        y = x * drive
+        if kind == "tube":
+            z = np.tanh(y + bias + 0.2) - np.tanh(0.2 + bias)
+        elif kind == "hard":
+            z = np.clip(y, -1, 1)
+        elif kind == "fold":
+            z = np.sin(y * np.pi / 2)
+        elif kind == "diode":
+            z = np.where(y > 0, 1 - np.exp(-y), -(1 - np.exp(y)) * 0.8)
+        else:
+            z = np.tanh(y + bias) - np.tanh(bias)
+        return z / max(np.tanh(drive), 1e-3)
+    return L * (1 - mix) + s(L) * mix, R * (1 - mix) + s(R) * mix
+
+
+def exciter(L, R, freq=3500, drive=3.0, mix=0.15):
+    """Harmonic exciter: saturate the top band and blend it back in for air and bite."""
+    hL, hR = circ_eq(L, [("hp", freq, 0, 0.7)]), circ_eq(R, [("hp", freq, 0, 0.7)])
+    return L + np.tanh(hL * drive) * mix, R + np.tanh(hR * drive) * mix
+
+
+def bitcrush(L, R, bits=8, downsample=4, mix=1.0):
+    def c(x):
+        y = np.repeat(x[::downsample], downsample)[: len(x)] if downsample > 1 else x
+        q = 2 ** (bits - 1)
+        return np.round(y * q) / q
+    return L * (1 - mix) + c(L) * mix, R * (1 - mix) + c(R) * mix
+
+
+def tape(L, R, drive=1.4, wow=0.6, flutter=0.15, hiss=0.0, T=None, seed=7):
+    """Tape machine: soft saturation, head bump, HF roll-off, wow & flutter (circular, whole cycles per loop)."""
+    n = len(L)
+    dur = n / SR
+    t = np.arange(n) / SR
+    wr = max(round(0.5 * dur), 1) / dur      # ~0.5 Hz, snapped to whole cycles per loop
+    fr = max(round(7.0 * dur), 1) / dur      # ~7 Hz
+    d = (2.0 + wow * np.sin(2 * np.pi * wr * t) + flutter * np.sin(2 * np.pi * fr * t)) / 1000 * SR
+    out = []
+    rng = np.random.default_rng(seed)
+    for x in (L, R):
+        x = np.interp((np.arange(n) - d) % n, np.arange(n), x, period=n)
+        x = np.tanh(x * drive) / np.tanh(drive)
+        x = circ_eq(x, [("peak", 90, 1.5, 0.8), ("highshelf", 9000, -3, 0.7)])
+        if hiss:
+            x = x + circ_eq(rng.standard_normal(n), [("hp", 2000, 0, 0.7)]) * hiss * 0.003
+        out.append(x)
+    return out[0], out[1]
+
+
+def vinyl(L, R, crackle=0.5, rumble=0.3, wear=0.5, seed=3):
+    """Vinyl record: crackle, low rumble and worn high end."""
+    n = len(L)
+    rng = np.random.default_rng(seed)
+    pops = np.zeros(n)
+    k = int(crackle * n / SR * 18)
+    pos = rng.integers(0, n, k)
+    pops[pos] = rng.standard_normal(k) * rng.random(k) ** 3
+    pops = circ_eq(pops, [("hp", 1500, 0, 0.7)]) * 0.6
+    rum = circ_eq(rng.standard_normal(n), [("lp", 40, 0, 0.7)]) * rumble * 0.05
+    w = [("highshelf", 7000, -9 * wear, 0.7), ("lowshelf", 120, -3 * wear, 0.7)]
+    return circ_eq(L, w) + pops + rum, circ_eq(R, w) + np.roll(pops, 37) + rum
+
+
+# ------------------------------------------------------------------ modulation
+
+def _mod_delay(x, d_samples):
+    n = len(x)
+    return np.interp((np.arange(n) - d_samples) % n, np.arange(n), x, period=n)
+
+
+def _cyc(rate, n):  # snap an LFO to whole cycles per loop so it is seamless
+    dur = n / SR
+    return max(round(rate * dur), 1) / dur
+
+
+def chorus(L, R, rate=0.4, depth_ms=4.0, base_ms=14.0, mix=0.45, voices=3):
+    n = len(L)
+    t = np.arange(n) / SR
+    r = _cyc(rate, n)
+    oL, oR = L * (1 - mix * 0.5), R * (1 - mix * 0.5)
+    for v in range(voices):
+        ph = 2 * np.pi * v / voices
+        dL = (base_ms + depth_ms * np.sin(2 * np.pi * r * t + ph)) / 1000 * SR
+        dR = (base_ms + depth_ms * np.sin(2 * np.pi * r * t + ph + np.pi / 2)) / 1000 * SR
+        oL += _mod_delay(L, dL) * mix / voices * 1.4
+        oR += _mod_delay(R, dR) * mix / voices * 1.4
+    return oL, oR
+
+
+def flanger(L, R, rate=0.15, depth_ms=3.0, base_ms=1.0, fb=0.6, mix=0.5, T=None, sync_bars=None):
+    """Jet flanger. sync_bars + T: one sweep per N bars."""
+    n = len(L)
+    t = np.arange(n) / SR
+    r = (1 / (sync_bars * 16 * T.step)) if (sync_bars and T is not None) else _cyc(rate, n)
+    r = _cyc(r, n)
+    out = []
+    for x, ph in ((L, 0), (R, np.pi / 3)):
+        d = (base_ms + depth_ms * (0.5 + 0.5 * np.sin(2 * np.pi * r * t + ph))) / 1000 * SR
+        y = x.copy()
+        for _ in range(3):  # feedback approximated by iterating the modulated delay
+            y = x + fb * _mod_delay(y, d)
+        out.append(x * (1 - mix) + y * (1 - fb * 0.5) * mix)
+    return out[0], out[1]
+
+
+def phaser(L, R, rate=0.25, stages=6, lo=300, hi=3000, fb=0.4, mix=0.5):
+    """Classic swept all-pass phaser (block-processed, loop-safe pre-roll)."""
+    n = len(L)
+    r = _cyc(rate, n)
+    t = np.arange(n) / SR
+    out = []
+    for x, ph in ((L, 0), (R, np.pi / 2)):
+        fc = lo * (hi / lo) ** (0.5 + 0.5 * np.sin(2 * np.pi * r * t + ph))
+
+        def proc(z, fcz):
+            y = z.copy()
+            for _ in range(stages):
+                y = _ap_tv(y, fcz)
+            return y
+        pre = int(0.25 * SR)
+        z = np.concatenate([x[-pre:], x])
+        fz = np.concatenate([fc[-pre:], fc])
+        wet = proc(z, fz)[pre:]
+        wet = wet + fb * proc(wet, fc) * 0.5 if fb else wet
+        out.append(x * (1 - mix) + (x + wet) * 0.5 * mix)
+    return out[0], out[1]
+
+
+def _ap_tv(x, fc, block=64):
+    n = len(x)
+    y = np.empty(n)
+    zi = np.zeros((1, 2))
+    for a in range(0, n, block):
+        b, aa = rbj_eq("allpass", float(fc[a]), 0, 0.7)
+        sos = np.array([[b[0], b[1], b[2], 1.0, aa[1], aa[2]]])
+        y[a:a + block], zi = sosfilt(sos, x[a:a + block], zi=zi)
+    return y
+
+
+def autopan(L, R, T, beats=1.0, depth=0.8, shape="sine"):
+    """Tempo-synced auto-pan (one full left-right cycle per `beats`)."""
+    n = len(L)
+    t = np.arange(n) / SR
+    r = _cyc(1 / (beats * 4 * T.step), n)
+    p = 2 * np.pi * r * t
+    lfo = np.sin(p) if shape == "sine" else np.sign(np.sin(p))
+    pan = lfo * depth
+    m = (L + R) * 0.5
+    return m * np.cos((pan + 1) * np.pi / 4) * 1.414, m * np.sin((pan + 1) * np.pi / 4) * 1.414
+
+
+def tremolo(L, R, T, beats=0.25, depth=0.6, shape="sine"):
+    n = len(L)
+    t = np.arange(n) / SR
+    r = _cyc(1 / (beats * 4 * T.step), n)
+    p = 2 * np.pi * r * t
+    l = 0.5 + 0.5 * (np.sin(p) if shape == "sine" else np.sign(np.sin(p)))
+    g = 1 - depth * l
+    return L * g, R * g
+
+
+def trance_gate(L, R, T, pattern="x.x.xx.x.xx.x.x.", smooth_ms=4.0, depth=1.0, bars=None):
+    """16-step trance gate (pattern chars: x on, o half, . off). bars: optional (start, end) bar range."""
+    n = len(L)
+    g = np.ones(n)
+    st = int(T.step * SR)
+    pat = pattern.replace(" ", "")
+    lv = {"x": 1.0, "X": 1.0, "o": 0.5, ".": 0.0}
+    b0, b1 = bars if bars else (0, T.bars)
+    for b in range(b0, b1):
+        for i in range(16):
+            a = T.smp(b * 16 + i)
+            v = lv.get(pat[i % len(pat)], 1.0)
+            g[a:a + st] = 1 - depth * (1 - v)
+    k = max(int(smooth_ms / 1000 * SR), 1)
+    ker = np.ones(k) / k
+    g = np.convolve(np.concatenate([g[-k:], g, g[:k]]), ker, "same")[k:k + n]
+    return L * g, R * g
+
+
+def ring_mod(L, R, freq=440.0, mix=0.5):
+    n = len(L)
+    f = _cyc(freq, n)
+    c = np.sin(2 * np.pi * f * np.arange(n) / SR)
+    return L * (1 - mix) + L * c * mix, R * (1 - mix) + R * c * mix
+
+
+# ------------------------------------------------------------------ stereo
+
+def widen(L, R, amount=1.5, bass_mono_hz=150):
+    """Mid/side width with mono-safe low end."""
+    m, s = (L + R) * 0.5, (L - R) * 0.5
+    s = s * amount
+    if bass_mono_hz:
+        s = circ_eq(s, [("hp", bass_mono_hz, 0, 0.7)])
+    return m + s, m - s
+
+
+def haas(L, R, ms=12.0, side="R"):
+    d = ms / 1000 * SR
+    if side == "R":
+        return L, _mod_delay(R, np.full(len(R), d))
+    return _mod_delay(L, np.full(len(L), d)), R
+
+
+def mono_below(L, R, freq=120):
+    lowL, lowR = circ_eq(L, [("lp", freq, 0, 0.7)]), circ_eq(R, [("lp", freq, 0, 0.7)])
+    mono = (lowL + lowR) * 0.5
+    return L - lowL + mono, R - lowR + mono
+
+
+def spin(L, R, T, turns=4, bar=0, bars=None):
+    """Rotate the image around the listener `turns` times (full loop if bars is None)."""
+    n = len(L)
+    a = T.smp(bar * 16)
+    m = n if bars is None else int(bars * 16 * T.step * SR)
+    ang = np.zeros(n)
+    idx = (np.arange(m) + a) % n
+    ang[idx] = 2 * np.pi * turns * np.arange(m) / m
+    mid = (L + R) * 0.5
+    side = (L - R) * 0.5
+    pan = np.sin(ang)
+    front = np.cos(ang)
+    oL = mid * np.cos((pan + 1) * np.pi / 4) * 1.414 + side * front
+    oR = mid * np.sin((pan + 1) * np.pi / 4) * 1.414 - side * front
+    return oL, oR
+
+
+# ------------------------------------------------------------------ time / space
+
+def delay(L, R, T, steps=3, fb=0.45, mix=0.35, pingpong=True, lp_hz=5000, hp_hz=250, taps=8):
+    """Tempo-synced (ping-pong) delay with filtered, darkening repeats. Circular."""
+    d = int(round(steps * T.step * SR))
+    l, r = circ_eq(L, [("hp", hp_hz, 0, 0.7)]), circ_eq(R, [("hp", hp_hz, 0, 0.7)])
+    oL, oR = np.zeros(len(L)), np.zeros(len(R))
+    for i in range(taps):
+        l, r = (np.roll(r, d) * fb, np.roll(l, d) * fb) if pingpong else (np.roll(l, d) * fb, np.roll(r, d) * fb)
+        if lp_hz:
+            l, r = circ_eq(l, [("lp", lp_hz, 0, 0.7)]), circ_eq(r, [("lp", lp_hz, 0, 0.7)])
+        oL += l
+        oR += r
+    return L + oL * mix, R + oR * mix
+
+
+def tape_echo(L, R, T, steps=3, fb=0.55, mix=0.35, drive=1.6, wow=1.0):
+    """Saturated, wobbly, ever-darker dub echo."""
+    d = int(round(steps * T.step * SR))
+    n = len(L)
+    t = np.arange(n) / SR
+    wob = wow * np.sin(2 * np.pi * _cyc(0.7, n) * t) / 1000 * SR
+    l, r = L.copy(), R.copy()
+    oL, oR = np.zeros(n), np.zeros(n)
+    for i in range(7):
+        l = np.tanh(_mod_delay(np.roll(l, d), wob) * fb * drive) / drive
+        r = np.tanh(_mod_delay(np.roll(r, d), -wob) * fb * drive) / drive
+        l, r = circ_eq(l, [("lp", 4500 - i * 400, 0, 0.7), ("hp", 300, 0, 0.7)]), \
+            circ_eq(r, [("lp", 4500 - i * 400, 0, 0.7), ("hp", 300, 0, 0.7)])
+        oL += l
+        oR += r
+    return L + oL * mix, R + oR * mix
+
+
+def _ir(length, decay, damp, rng, pre_ms=12, er=None, width=1.0):
+    m = int(length * SR)
+    t = np.arange(m) / SR
+    out = []
+    for c in range(2):
+        x = rng.standard_normal(m) * np.exp(-t * 6.9 / decay)
+        # frequency-dependent decay: progressively darker tail
+        x = circ_eq(x, [("lp", damp, 0, 0.6)])
+        late = circ_eq(x, [("lp", damp * 0.35, 0, 0.6)])
+        mixc = np.clip(t / max(decay, 1e-3), 0, 1)
+        x = x * (1 - mixc) + late * mixc
+        if er:
+            for dt, g in er:
+                k = int((dt + 0.0007 * c * width) * SR)
+                if k < m:
+                    x[k] += g * (1 if c == 0 else -0.9)
+        p = int(pre_ms / 1000 * SR)
+        x = np.concatenate([np.zeros(p), x])[:m]
+        out.append(x / np.sqrt((x ** 2).sum() + 1e-12))
+    return out
+
+
+def _conv_circ(x, ir):
+    n = len(x)
+    h = np.zeros(n)
+    k = min(len(ir), n)
+    h[:k] = ir[:k]
+    return np.fft.irfft(np.fft.rfft(x) * np.fft.rfft(h), n)
+
+
+def reverb(L, R, kind="hall", mix=0.3, decay=None, damp=None, pre_ms=None, seed=11, width=1.0):
+    """Algorithmic-IR reverbs, circular (tails wrap into the loop start). kind: room | plate | hall | cathedral |
+    spring | gated."""
+    P = {"room": (0.6, 7000, 6, [(0.007, .5), (0.011, .35), (0.017, .3), (0.023, .2)]),
+         "plate": (1.8, 9000, 2, None),
+         "hall": (2.8, 6000, 18, [(0.019, .3), (0.029, .25), (0.041, .2)]),
+         "cathedral": (6.0, 4500, 35, [(0.031, .25), (0.053, .2), (0.079, .15)]),
+         "spring": (1.6, 4000, 3, None),
+         "gated": (0.35, 8000, 4, [(0.005, .5), (0.009, .4)])}
+    dec, dmp, pre, er = P[kind]
+    dec, dmp, pre = decay or dec, damp or dmp, pre_ms if pre_ms is not None else pre
+    rng = np.random.default_rng(seed)
+    irL, irR = _ir(dec * 1.2 if kind != "gated" else dec, dec, dmp, rng, pre, er, width)
+    if kind == "gated":
+        g = np.ones(len(irL))
+        g[int(0.3 * SR):] = 0
+        irL, irR = irL * g, irR * g
+    if kind == "spring":  # dispersive 'boing': chirped comb on the IR
+        irL, irR = comb(irL, 31, 0.5, 0.5), comb(irR, 37, 0.5, 0.5)
+    sL = circ_eq(L, [("hp", 180, 0, 0.7)])
+    sR = circ_eq(R, [("hp", 180, 0, 0.7)])
+    wL, wR = _conv_circ(sL, irL), _conv_circ(sR, irR)
+    s = np.sqrt((sL ** 2).mean() + (sR ** 2).mean()) / (np.sqrt((wL ** 2).mean() + (wR ** 2).mean()) + 1e-12)
+    return L + wL * s * mix, R + wR * s * mix
+
+
+room = lambda L, R, mix=0.25, **k: reverb(L, R, "room", mix, **k)
+plate = lambda L, R, mix=0.3, **k: reverb(L, R, "plate", mix, **k)
+hall = lambda L, R, mix=0.3, **k: reverb(L, R, "hall", mix, **k)
+cathedral = lambda L, R, mix=0.35, **k: reverb(L, R, "cathedral", mix, **k)
+
+
+def pitch_shift(x, semitones, grain=0.06):
+    """Circular granular pitch shifter (two crossfaded grains). Good for shimmer / harmonies, not surgical."""
+    n = len(x)
+    ratio = 2 ** (semitones / 12)
+    g = n / max(round(n / (grain * SR)), 1)  # whole number of grains per loop -> seamless
+    idx = np.arange(n)
+    out = np.zeros(n)
+    for off in (0, g / 2):
+        ph = ((idx + off) % g) / g
+        d = (1 - ratio) * ph * g  # read pointer drifts by (ratio-1) samples per sample within a grain
+        w = np.sin(np.pi * ph) ** 2
+        out += np.interp((idx - d) % n, idx, x, period=n) * w
+    return out
+
+
+def shimmer(L, R, mix=0.3, shift=12, decay=4.0, amount=0.5):
+    """Shimmer reverb: a big hall whose tail is pitched up an octave and fed back in."""
+    wL, wR = reverb(L, R, "hall", 1.0, decay=decay)
+    wL, wR = wL - L, wR - R
+    sL, sR = pitch_shift(wL, shift), pitch_shift(wR, shift)
+    sL, sR = reverb(sL, sR, "hall", 1.0, decay=decay * 1.3, seed=12)
+    return L + (wL + sL * amount) * mix, R + (wR + sR * amount) * mix
+
+
+def freeze(x, at, length=1.0, grain=0.12, density=40, seed=5):
+    """Granular freeze: smear a moment of audio (sample index `at`) into a sustained texture of `length` s."""
+    rng = np.random.default_rng(seed)
+    m = int(length * SR)
+    g = int(grain * SR)
+    out = np.zeros(m + g)
+    w = np.hanning(g)
+    for _ in range(int(density * length)):
+        src = (at + rng.integers(-g, g)) % len(x)
+        dst = rng.integers(0, m)
+        seg = np.take(x, np.arange(src, src + g), mode="wrap")
+        out[dst:dst + g] += seg * w
+    out = out[:m]
+    return out / (np.abs(out).max() + 1e-9) * (np.abs(x).max() + 1e-9) * 0.6
+
+
+# ------------------------------------------------------------------ DJ / glitch (region effects)
+
+def tape_stop(L, R, T, bar, beats=2.0, curve=2.0):
+    """Tape-stop at `bar`: playback slows to a halt over `beats`, then silence until the bar ends."""
+    n = len(L)
+    a = T.smp(bar * 16)
+    m = int(beats * 4 * T.step * SR)
+    bar_n = int(16 * T.step * SR)
+    out = []
+    for x in (L, R):
+        y = x.copy()
+        speed = (1 - np.arange(m) / m) ** curve
+        pos = np.cumsum(speed)
+        src = np.take(x, (a + pos.astype(int)) % n, mode="wrap")
+        idx = (np.arange(m) + a) % n
+        y[idx] = src * np.minimum(1, (1 - np.arange(m) / m) * 8)
+        rest = (np.arange(m, bar_n) + a) % n if bar_n > m else []
+        if len(rest):
+            y[rest] = 0
+        out.append(y)
+    return out[0], out[1]
+
+
+def beat_repeat(L, R, T, bar, step=12, length=4, size=1.0, pitch_ramp=0.0, decay=1.0):
+    """Stutter: grab `size` steps at (bar, step) and repeat them to fill `length` steps (optionally rising)."""
+    n = len(L)
+    a = T.smp(bar * 16 + step)
+    sz = int(size * T.step * SR)
+    out = []
+    for x in (L, R):
+        y = x.copy()
+        grab = np.take(x, np.arange(a, a + sz), mode="wrap")
+        reps = int(np.ceil(length / size))
+        for i in range(reps):
+            seg = grab
+            if pitch_ramp:
+                r = 2 ** (pitch_ramp * i / reps / 12)
+                seg = np.interp(np.arange(0, sz) * r % sz, np.arange(sz), grab)
+            f = min(64, sz // 4)
+            seg = seg.copy()
+            seg[:f] *= np.linspace(0, 1, f)
+            seg[-f:] *= np.linspace(1, 0, f)
+            idx = (np.arange(sz) + a + i * sz) % n
+            y[idx] = seg * (decay ** i)
+        out.append(y)
+    return out[0], out[1]
+
+
+def reverse_region(L, R, T, bar, step=0, length=16, fade=0.005):
+    n = len(L)
+    a = T.smp(bar * 16 + step)
+    m = int(length * T.step * SR)
+    idx = (np.arange(m) + a) % n
+    f = int(fade * SR)
+    out = []
+    for x in (L, R):
+        y = x.copy()
+        seg = x[idx][::-1].copy()
+        seg[:f] *= np.linspace(0, 1, f)
+        seg[-f:] *= np.linspace(1, 0, f)
+        y[idx] = seg
+        out.append(y)
+    return out[0], out[1]
+
+
+def filter_sweep(L, R, T, bar, bars, f0=200, f1=18000, kind="lp", q=1.5):
+    """DJ filter sweep over a region (rest of the loop untouched)."""
+    n = len(L)
+    a = T.smp(bar * 16)
+    m = int(bars * 16 * T.step * SR)
+    idx = (np.arange(m) + a) % n
+    cut = f0 * (f1 / f0) ** (np.arange(m) / m)
+    out = []
+    for x in (L, R):
+        y = x.copy()
+        pre = int(0.05 * SR)
+        seg = np.take(x, np.arange(a - pre, a + m), mode="wrap")
+        cc = np.concatenate([np.full(pre, cut[0]), cut])
+        y[idx] = tvf(seg, cc, q, kind)[pre:]
+        out.append(y)
+    return out[0], out[1]
+
+
+# ------------------------------------------------------------------ chains
+
+def chain(*fns):
+    """Compose several inserts (made with ins()) into one insert."""
+    def w(L, R, T=None):
+        for f in fns:
+            L, R = f(L, R, T)
+        return L, R
+    return w
+
+
+PRESETS = {
+    "lead_wide": lambda: [ins(chorus, mix=0.35), ins(widen, amount=1.3)],
+    "pad_dream": lambda: [ins(chorus, rate=0.2, mix=0.5), ins(shimmer, mix=0.25)],
+    "drum_punch": lambda: [ins(transient, attack=4.0, sustain=-2.0), ins(compressor, thresh=-16, ratio=4,
+                                                                         attack=0.008, release=0.08, makeup=2)],
+    "bass_grit": lambda: [ins(saturate, drive=2.5, kind="tube", mix=0.6), ins(mono_below, freq=150)],
+    "lofi": lambda: [ins(bitcrush, bits=10, downsample=2, mix=0.5), ins(tape), ins(vinyl, crackle=0.4)],
+    "radio": lambda: [ins(eq, [("hp", 400, 0, 0.9), ("lp", 3500, 0, 0.9), ("peak", 1500, 4, 1.0)]),
+                      ins(saturate, drive=3, kind="hard", mix=0.4)],
+    "underwater": lambda: [ins(eq, [("lp", 600, 0, 1.2)]), ins(chorus, rate=0.3, depth_ms=8, mix=0.6)],
+}
+
+
+def preset(name):
+    return PRESETS[name]()
+
+
+# =====================================================================================================
+# v6 additions — new loop-safe effects (nothing above was changed)
+# =====================================================================================================
+
+def pump(L, R, T, depth=0.7, release_steps=3.0, curve=2.5, every=4, offset=0, bars=None):
+    """Tempo-synced sidechain 'pump' without needing a kick list: ducks on every `every` steps.
+    curve > 1 holds the duck longer before swelling back (classic French-house / EDM breathing)."""
+    n = len(L)
+    st = T.step * SR
+    rel = max(int(release_steps * st), 2)
+    shape = 1 - depth * (1 - np.linspace(0, 1, rel)) ** curve
+    g = np.ones(n)
+    b0, b1 = bars if bars else (0, T.bars)
+    for s in range(b0 * 16 + offset, b1 * 16, every):
+        idx = (np.arange(rel) + T.smp(s)) % n
+        g[idx] = np.minimum(g[idx], shape)
+    return L * g, R * g
+
+
+def auto_filter(L, R, T, beats=2.0, lo=300, hi=6000, q=2.0, kind="lp", shape="sine", mix=1.0):
+    """Tempo-synced LFO filter (exp-scaled cutoff), seamless: whole LFO cycles per loop."""
+    n = len(L)
+    cycles = max(1, int(round(n / (beats * 4 * T.step * SR))))
+    ph = (cycles * np.arange(n) / n) % 1
+    if shape == "saw":
+        u = ph
+    elif shape == "square":
+        u = (ph < 0.5).astype(float)
+    elif shape == "tri":
+        u = 1 - np.abs(2 * ph - 1)
+    else:
+        u = 0.5 - 0.5 * np.cos(2 * np.pi * ph)
+    cut = lo * (hi / lo) ** u
+    pre = int(min(n, 0.3 * SR))
+    c2 = np.concatenate([cut[-pre:], cut])
+    wL = tvf(np.concatenate([L[-pre:], L]), c2, q, kind)[pre:]
+    wR = tvf(np.concatenate([R[-pre:], R]), c2, q, kind)[pre:]
+    return L * (1 - mix) + wL * mix, R * (1 - mix) + wR * mix
+
+
+def soft_clip(L, R, ceiling=-1.0, knee=0.3, drive_db=0.0):
+    """Smooth clipper (sine knee): loudness without the pumping of a limiter. ceiling in dBFS."""
+    c = undb(ceiling)
+    g = undb(drive_db)
+
+    def s(x):
+        y = x * g / c
+        a = np.abs(y)
+        lo = 1 - knee
+        out = np.where(a <= lo, y, np.sign(y) * (lo + knee * np.sin(np.minimum((a - lo) / knee, 1) * np.pi / 2)))
+        return out * c
+    return s(L), s(R)
+
+
+def dynamic_eq(L, R, freq=3500, q=1.5, thresh=-30.0, max_cut=-6.0, attack=0.002, release=0.08, block=64):
+    """Band compressor: dips `freq` only while that band is loud (tames harsh leads, boomy bass notes)."""
+    n = len(L)
+    m = (L + R) / 2
+    band = circ_eq(m, [("band", freq, 0, q)])
+    lv = db(_block_level(band, block, "rms"))
+    over = np.maximum(lv - thresh, 0)
+    gdb = np.maximum(-over * 0.6, max_cut)
+    e = onepole_env(-gdb, attack, release, block)
+    gain = undb(-_upsample_env(e, block, n)) - 1  # 0 when idle, negative when cutting
+    bL, bR = circ_eq(L, [("band", freq, 0, q)]), circ_eq(R, [("band", freq, 0, q)])
+    return L + bL * gain, R + bR * gain
+
+
+def deesser(L, R, freq=6500, thresh=-28.0, amount=-8.0):
+    return dynamic_eq(L, R, freq, 2.0, thresh, amount, 0.001, 0.05, 32)
+
+
+def band_width(L, R, xovers=(200, 3000), widths=(0.0, 1.1, 1.5)):
+    """Multiband stereo imager: e.g. mono lows, wider highs. widths per band (0 mono, 1 unchanged)."""
+    out = [np.zeros(len(L)), np.zeros(len(L))]
+    for bL, bR, w in zip(linear_phase_split(L, xovers), linear_phase_split(R, xovers), widths):
+        m, s = (bL + bR) / 2, (bL - bR) / 2 * w
+        out[0] += m + s
+        out[1] += m - s
+    return out[0], out[1]
+
+
+def doppler(L, R, T, bar=0, bars=1, cents=120, pan_depth=1.0, mix=1.0):
+    """Racing pass-by: pitch falls by `cents` and the sound sweeps left->right across `bars`, with a
+    level/brightness peak at the middle. Great on a lead for an 'overtake' moment."""
+    n = len(L)
+    a = T.smp(bar * 16)
+    length = int(bars * 16 * T.step * SR)
+    u = np.arange(length) / max(length - 1, 1)
+    pos = np.tanh((u - 0.5) * 6)  # -1 -> +1, fast through the middle
+    ratio = 2 ** (-(cents / 1200) * (pos + 1) / 2 + cents / 2400)  # above pitch on approach, below after
+    rd = np.cumsum(ratio) - np.arange(length)  # read-pointer offset
+    idx = (a + np.arange(length) + rd) % n
+    segL = np.interp(idx, np.arange(n), L, period=n)
+    segR = np.interp(idx, np.arange(n), R, period=n)
+    mono = (segL + segR) / 2
+    near = 0.55 + 0.45 * np.exp(-((u - 0.5) * 4) ** 2)
+    p = pos * pan_depth
+    wl, wr = np.cos((p + 1) * np.pi / 4) * 1.414 * near, np.sin((p + 1) * np.pi / 4) * 1.414 * near
+    oL, oR = L.copy(), R.copy()
+    w = (np.arange(length) + a) % n
+    oL[w] = L[w] * (1 - mix) + mono * wl * mix
+    oR[w] = R[w] * (1 - mix) + mono * wr * mix
+    return oL, oR
+
+
+def stutter(L, R, T, bar, step=0, length=8, division=1.0, fade_ms=2.0, gate=0.85):
+    """Glitch stutter: repeat a slice `division` steps long across `length` steps, gated (seamless)."""
+    n = len(L)
+    a = T.smp(bar * 16 + step)
+    sl = max(int(division * T.step * SR), 16)
+    on = int(sl * gate)
+    k = max(int(fade_ms / 1000 * SR), 1)
+    win = np.ones(sl)
+    win[on:] = 0
+    win[:k] *= np.linspace(0, 1, k)
+    if on > k:
+        win[on - k:on] *= np.linspace(1, 0, k)
+    total = int(length * T.step * SR)
+    oL, oR = L.copy(), R.copy()
+    src = (np.arange(sl) + a) % n
+    for r in range(0, total, sl):
+        m = min(sl, total - r)
+        dst = (np.arange(m) + a + r) % n
+        oL[dst] = L[src[:m]] * win[:m]
+        oR[dst] = R[src[:m]] * win[:m]
+    return oL, oR
+
+
+def octaver(L, R, down=0.5, up=0.0, mix=0.5):
+    """Add sub-octave (and/or octave-up) granular copies: fat leads, monster basses."""
+    oL, oR = L.copy(), R.copy()
+    for semis, g in ((-12, down), (12, up)):
+        if g:
+            oL = oL + pitch_shift(L, semis) * g * mix
+            oR = oR + pitch_shift(R, semis) * g * mix
+    return oL, oR
+
+
+def vocoder(L, R, carrier, n_bands=16, lo=100, hi=8000, q=6.0, release=0.03, mix=1.0, block=64):
+    """Channel vocoder: (L, R) is the modulator (drums, vocal chop...), carrier is a mono synth array."""
+    n = len(L)
+    m = (L + R) / 2
+    edges = lo * (hi / lo) ** (np.arange(n_bands) / max(n_bands - 1, 1))
+    out = np.zeros(n)
+    for fc in edges:
+        mb = circ_eq(m, [("band", fc, 0, q)])
+        cb = circ_eq(np.asarray(carrier, float)[:n], [("band", fc, 0, q)])
+        lv = _block_level(mb, block, "rms")
+        e = _upsample_env(onepole_env(lv, 0.002, release, block), block, n)
+        out += cb * e
+    out = out / (np.abs(out).max() + 1e-9) * max(np.abs(m).max(), 1e-9)
+    return L * (1 - mix) + out * mix, R * (1 - mix) + out * mix
+
+
+def granular_stretch(L, R, T, bar, bars=1, factor=0.5, grain=0.08, mix=1.0, seed=9):
+    """Slow a region down (factor < 1) granularly without pitch change — dreamy 'time slip' moment."""
+    n = len(L)
+    a = T.smp(bar * 16)
+    length = int(bars * 16 * T.step * SR)
+    g = int(grain * SR)
+    hop = g // 4
+    w = np.hanning(g)
+    rng = np.random.default_rng(seed)
+    out = [np.zeros(length + g), np.zeros(length + g)]
+    norm = np.zeros(length + g)
+    for o in range(0, length, hop):
+        src = (a + int(o * factor) + rng.integers(-hop // 2, hop // 2 + 1)) % n
+        idx = (np.arange(g) + src) % n
+        out[0][o:o + g] += L[idx] * w
+        out[1][o:o + g] += R[idx] * w
+        norm[o:o + g] += w
+    norm = np.maximum(norm, 1e-3)
+    oL, oR = L.copy(), R.copy()
+    dst = (np.arange(length) + a) % n
+    oL[dst] = L[dst] * (1 - mix) + (out[0] / norm)[:length] * mix
+    oR[dst] = R[dst] * (1 - mix) + (out[1] / norm)[:length] * mix
+    return oL, oR
+
+
+def lofi_radio(L, R, amount=1.0):
+    """Cockpit-radio / comms colour: narrow band, crunch, a touch of noise."""
+    bL, bR = eq(L, R, [("hp", 350, 0, 0.8), ("lp", 3800, 0, 0.8), ("peak", 1800, 5, 0.9)])
+    bL, bR = saturate(bL, bR, 2.5 * amount + 0.5, 1.0, "hard")
+    rng = np.random.default_rng(4)
+    nz = circ_eq(rng.standard_normal(len(L)), [("band", 2500, 0, 0.7)]) * 0.004 * amount
+    return bL + nz, bR + nz
+
+
+def mid_side(L, R, mid_db=0.0, side_db=0.0, side_hp=0.0):
+    """M/S gain, with optional high-pass on the side channel (keeps the low end mono & tight)."""
+    m, s = (L + R) / 2 * undb(mid_db), (L - R) / 2 * undb(side_db)
+    if side_hp:
+        s = circ_eq(s, [("hp", side_hp, 0, 0.7)])
+    return m + s, m - s
+
+
+def gain(L, R, db_=0.0):
+    g = undb(db_)
+    return L * g, R * g
+
+
+def master_chain(L, R, style="game"):
+    """One-call mastering for a finished mix. style: game (dynamic, -16 LUFS-ish target after studio.normalize)
+    | album (louder, glued) | gentle."""
+    if style == "album":
+        L, R = mid_side(L, R, 0, 0.5, 120)
+        L, R = multiband(L, R)
+        L, R = glue(L, R, -12, 2.0, 0.01, 0.2, 1.0)
+        L, R = exciter(L, R, 4000, 2.5, 0.08)
+        L, R = soft_clip(L, R, -0.6, 0.4, 1.0)
+    elif style == "gentle":
+        L, R = glue(L, R, -10, 1.5, 0.02, 0.25, 0.5)
+    else:
+        L, R = mid_side(L, R, 0, 0, 100)
+        L, R = glue(L, R, -14, 1.8, 0.01, 0.2, 0.8)
+        L, R = soft_clip(L, R, -0.8, 0.3)
+    return L, R
+
+
+PRESETS.update({
+    "lead_scream": lambda: [ins(dynamic_eq, freq=3200, thresh=-26), ins(saturate, drive=2.0, kind="tube", mix=0.4),
+                            ins(chorus, mix=0.25), ins(widen, amount=1.25)],
+    "bass_neuro": lambda: [ins(saturate, drive=3, kind="fold", mix=0.35), ins(dynamic_eq, freq=250, thresh=-20),
+                           ins(mono_below, freq=160)],
+    "pad_pump": lambda: [ins(pump, depth=0.65, release_steps=3.5), ins(chorus, rate=0.25, mix=0.4)],
+    "comms": lambda: [ins(lofi_radio)],
+    "wide_top": lambda: [ins(band_width)],
+    "drum_crush": lambda: [ins(transient, attack=3.0), ins(saturate, drive=2.2, kind="tube", mix=0.5),
+                           ins(compressor, thresh=-18, ratio=6, attack=0.003, release=0.06, makeup=3)],
+    "filter_wobble": lambda: [ins(auto_filter, beats=1.0, lo=250, hi=4000, q=3.0)],
+})

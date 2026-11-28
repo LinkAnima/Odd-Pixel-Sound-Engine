@@ -1,0 +1,109 @@
+"""Odd Pixel Sound Engine — longform: turn a short project loop into a long seamless loop + an album version.
+
+The track is composed `passes` times with a different seed each pass (so random details change), the passes are
+joined into one long circular mix, and you can optionally drop some buses out for a stretch ("breather").
+
+  python3 ops.py longform --project P TRACK [--passes 3] [--breather lead,pads:2:16:8] [--lufs -14]
+     breather = buses : pass : start_bar : bars   (buses drop out for that stretch, with short fades)
+"""
+import os
+import numpy as np
+import core
+
+
+def compose_passes(mod, fname, passes=3):
+    """Run mod.<fname> `passes` times without rendering; pass p uses seed + 1009 * p."""
+    captured = []
+    real_render = core.Track.render
+    real_track = getattr(mod, "Track", core.Track)
+    idx = {"p": 0}
+
+    def capture(self, path, **kw):
+        captured.append((self, kw))
+        return self.n / core.SR
+
+    def factory(bpm, bars, seed, swing=0.0):
+        return core.Track(bpm, bars, seed + 1009 * idx["p"], swing)
+
+    core.Track.render = capture
+    mod.Track = factory
+    try:
+        for p in range(passes):
+            idx["p"] = p
+            getattr(mod, fname)("/dev/null")
+    finally:
+        core.Track.render = real_render
+        mod.Track = real_track
+    return captured
+
+
+def merge(captured, breather=None, fade=0.4):
+    """Join captured passes into one Track. breather: (bus_names, pass_index, start_bar, bars) or None."""
+    T0, kw = captured[0]
+    n = T0.n
+    P = len(captured)
+    L = core.Track(T0.bpm, T0.bars * P, 0)
+    L.n = n * P
+    L.rng = np.random.default_rng(12345)  # reverb IR only
+    names = []
+    for T, _ in captured:
+        for k in T.buses:
+            if k not in names:
+                names.append(k)
+    for k in names:
+        bl, br = L.bus(k)
+        for p, (T, _) in enumerate(captured):
+            if k in T.buses:
+                bl[p * n:(p + 1) * n] += T.buses[k][0]
+                br[p * n:(p + 1) * n] += T.buses[k][1]
+    for p, (T, _) in enumerate(captured):
+        L.kicks += [s + p * n for s in T.kicks]
+    L.sections = [(nm, b + p * T0.bars) for p in range(P) for nm, b in getattr(T0, "sections", [])]
+    targets = []
+    if breather:
+        buses, pi, b0, nb = breather
+        bar_n = int(16 * T0.step * core.SR)
+        a = pi * n + b0 * bar_n
+        b = a + nb * bar_n
+        f = int(fade * core.SR)
+        env = np.ones(L.n)
+        env[(np.arange(a, b)) % L.n] = 0
+        env[(np.arange(a - f, a)) % L.n] = np.linspace(1, 0, f)
+        env[(np.arange(f) + b) % L.n] = np.linspace(0, 1, f)
+        targets = [k for k in names if k in buses]
+        for k in targets:
+            L.buses[k][0] *= env
+            L.buses[k][1] *= env
+    return L, kw, targets
+
+
+def make(name, out_loop, out_album, passes=3, breather=None, fade_bars=8, master_lufs=None, master_style="album"):
+    """Long loop (normalised to the project's game loudness) + album version with a fade-out tail."""
+    import studio, project, fx
+    os.makedirs(out_loop, exist_ok=True)
+    os.makedirs(out_album, exist_ok=True)
+    nm, fn = studio.find(name)
+    mod = project.CURRENT.tracks()[nm][0]
+    L, kw, targets = merge(compose_passes(mod, fn.__name__, passes), breather)
+    loop_path = f"{out_loop}/{nm}_long.wav"
+    dur = L.render(loop_path, **kw)
+    sr, a, b = studio.read(loop_path)
+    x = np.stack([a, b], 1)
+    nb = int(fade_bars * 16 * L.step * sr)
+    tail = x[:nb].copy() * (np.linspace(1, 0, nb)[:, None] ** 1.5)
+    album = np.concatenate([x, tail])
+    apath = f"{out_album}/{nm}_album.wav"
+    meta = project.CURRENT.meta
+    if master_lufs is not None:
+        padded = np.concatenate([album, np.zeros((int(3 * sr), 2))])  # not a loop: no circular wrap
+        aL, aR = fx.master_chain(padded[:, 0], padded[:, 1], master_style)
+        aL, aR = aL[:len(album)], aR[:len(album)]
+        k = int(0.05 * sr)
+        aL[-k:] *= np.linspace(1, 0, k)
+        aR[-k:] *= np.linspace(1, 0, k)
+        studio.write(apath, aL, aR, sr)
+        studio.normalize(apath, apath, master_lufs, meta.get("true_peak_dbtp", -1.0))
+    else:
+        studio.write(apath, album[:, 0], album[:, 1], sr)
+    studio.normalize(loop_path, loop_path, meta.get("loudness_lufs", -16.0), meta.get("true_peak_dbtp", -1.0))
+    return loop_path, apath, dur, len(album) / sr, targets

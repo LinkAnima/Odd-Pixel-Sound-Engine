@@ -1,0 +1,1220 @@
+"""Odd Pixel Sound Engine — web bridge. Turns a song description (plain JSON-able dict) into audio.
+
+The web app calls these through Pyodide in a Web Worker; the desktop app calls the same functions natively.
+JSON in, audio / bytes out, so the interface never needs to know where the engine runs.
+
+  catalog()                              voices, drums, effects, modes, automation params, SFX layers
+  render(song, mode)                     -> {"L", "R", "stats"}   mode: loop | song   (stats include part meters)
+  audition(song, part_id, midi, row)     -> one note / hit, for instant feedback while editing
+  suggest(song, part_id, kind, n)        -> new chords / bass / melody / beat for a part (seeded per project)
+  render_cue(song, cue_id)               -> a one-shot musical cue in the song's key and tempo
+  render_sfx(song, sfx_id)               -> a designed sound effect
+  export(song, options)                  -> zip bytes (loop, song, long, album, layers, stems, MIDI, cues, SFX, Godot)
+
+Parts render with their own seeded randomness and are cached, so an edit re-renders only the part that changed.
+
+Song format (all numbers plain):
+  {"name", "bpm", "bars", "swing", "seed", "key": {"root": 57, "mode": "minor"},
+   "parts": [ {"id", "name", "kind": "drums"|"notes"|"line"|"break", "gain", "pan", "mute", "solo",
+               "send": {"verb", "echo"}, "duck", "layer", "fx": [{"type", "amount"}],
+               "auto": [{"param", "points": [[step, 0..1], ...]}],          (loop automation, repeats)
+               "alt": {...same content keys...},                              (optional pattern B)
+               drums:  "rows": [{"sound", "pattern": "X..x....", "gain", "params": {}}]   (X accent, x normal)
+               notes:  "voice", "params": {}, "notes": [[step, len, midi, vel], ...]
+               line:   "voice" (acid|reese|sub|wobble|fm), "params": {}, "notes": [[step, len, midi, vel, slide]]
+               break:  "flavour", "tune", "bars_mode": ["straight"|"chop"|"halftime"|"off", ...] } ],
+   "song": {"sections": [{"name", "bars", "type", "parts": {part_id: "A"|"B"|false}}], "transitions": true,
+            "automation": [{"id", "part", "param", "points": [[bar, 0..1], ...]}]},
+   "cues": [{"id", "name", "bars", "quantize": "beat"|"bar"|"none", "parts": [...]}],
+   "sfx":  [{"id", "name", "layers": [{"type", "params", "start" (ms), "gain", "pitch" (semitones)}],
+             "reverb", "crush", "width"}],
+   "mix": {"verb": 2.2, "master": "game"|"album"|"gentle"|"off", "lufs": -16}}
+"""
+import io, json, zipfile
+import numpy as np
+import core
+from core import Track, Kit, SR
+import instruments  # noqa: F401  (adds the extra voices to Kit)
+import fx, toolkit, expressive, theory
+
+# ------------------------------------------------------------------ catalog
+
+P = lambda lo, hi, default, label, step=None: {"min": lo, "max": hi, "default": default, "label": label,
+                                                 "step": step or ((hi - lo) / 100)}
+
+# name: (label, group, call kind, params)   call kinds: kit_mono, kit_poly, fn_mono, fn_poly
+VOICES = {
+    "fm_bass": ("FM bass", "Bass", "kit_mono", {"index": P(0, 8, 3, "FM index"), "ratio": P(0.5, 4, 1, "Ratio", 0.5),
+                                                 "decay": P(1, 15, 6, "Decay"), "drive": P(1, 4, 1.5, "Drive")}),
+    "neuro_bass": ("Neuro bass", "Bass", "kit_mono", {"cut0": P(100, 1500, 300, "Filter start", 10),
+                                                       "cut1": P(500, 8000, 2600, "Filter end", 50),
+                                                       "fold_amt": P(1, 5, 2.4, "Fold")}),
+    "growl_bass": ("Growl bass", "Bass", "kit_mono", {"rate": P(1, 16, 8, "Talk rate"), "vowel_mix": P(0, 1, 0.7, "Vowel")}),
+    "sub_sine": ("Sub sine", "Bass", "kit_mono", {"drive": P(1, 4, 1.2, "Drive")}),
+    "bass808": ("808 bass", "Bass", "kit_mono", {"drive": P(1, 5, 2.5, "Drive")}),
+    "funk_bass": ("Funk bass", "Bass", "fn_mono", {}),
+    "donk": ("Donk", "Bass", "kit_mono", {}),
+    "pluck": ("Pluck", "Keys", "kit_mono", {"bright": P(800, 10000, 4500, "Brightness", 100), "decay": P(4, 40, 20, "Decay")}),
+    "arp_pluck": ("Arp pluck", "Keys", "kit_mono", {"bright": P(500, 10000, 6000, "Brightness", 100),
+                                                     "res": P(0.7, 6, 2, "Resonance"), "decay": P(4, 30, 14, "Decay")}),
+    "ep": ("Electric piano", "Keys", "kit_poly", {"vel": P(0.2, 1, 0.8, "Velocity"), "tine": P(0, 2, 1, "Tine")}),
+    "rhodes": ("Rhodes", "Keys", "fn_poly", {}),
+    "piano": ("Piano", "Keys", "fn_poly", {}),
+    "mallet": ("Mallet", "Keys", "kit_mono", {"hard": P(0, 1, 0.6, "Hardness")}),
+    "vibes": ("Vibraphone", "Keys", "fn_mono", {}),
+    "kalimba": ("Kalimba", "Keys", "kit_mono", {}),
+    "bell": ("FM bell", "Keys", "kit_mono", {"ratio": P(1, 6, 3.5, "Ratio"), "index": P(0, 5, 2.5, "Index")}),
+    "glass": ("Glass", "Keys", "kit_mono", {"ratio": P(1, 5, 2.76, "Ratio"), "index": P(0, 4, 1.4, "Index")}),
+    "cowbell": ("Melodic cowbell", "Keys", "kit_mono", {}),
+    "supersaw": ("Supersaw", "Lead", "kit_poly", {"cut": P(500, 12000, 3000, "Cutoff", 100), "spread": P(0, 0.04, 0.018, "Spread", 0.001)}),
+    "pwm_lead": ("PWM lead", "Lead", "kit_mono", {"rate": P(0.1, 4, 0.8, "PWM rate"), "depth": P(0, 0.9, 0.35, "PWM depth"),
+                                                  "cut": P(800, 12000, 5000, "Cutoff", 100), "vib": P(0, 0.6, 0.15, "Vibrato")}),
+    "sync_lead": ("Hard-sync lead", "Lead", "kit_mono", {"sweep": P(0, 8, 3, "Sync sweep"), "decay": P(0.5, 12, 4, "Sweep decay"),
+                                                         "cut": P(1000, 12000, 7000, "Cutoff", 100)}),
+    "wavetable": ("Wavetable", "Lead", "kit_mono", {"pos0": P(0, 1, 0, "Table start"), "pos1": P(0, 1, 1, "Table end"),
+                                                    "cut": P(500, 12000, 6000, "Cutoff", 100)}),
+    "hoover": ("Hoover", "Lead", "kit_mono", {}),
+    "violin": ("Electric violin", "Lead", "fn_mono", {"bright": P(0.3, 2, 1, "Brightness")}),
+    "guitar": ("Electric guitar", "Lead", "fn_mono", {"bright": P(0.3, 2, 1, "Brightness")}),
+    "synth_piano": ("Synth piano", "Lead", "fn_mono", {"bright": P(0.3, 2, 1, "Brightness")}),
+    "vocal_chop": ("Vocal chop", "Vocal", "kit_mono", {"vib": P(0, 0.8, 0.25, "Vibrato"), "breath": P(0, 1, 0.3, "Breath")}),
+    "vox_stab": ("Vocal stab", "Vocal", "kit_poly", {}),
+    "choir": ("Choir", "Vocal", "kit_poly", {"breath": P(0, 2, 1, "Breath")}),
+    "morph_pad": ("Morph pad", "Pad", "kit_poly", {"cut0": P(100, 3000, 600, "Filter start", 10),
+                                                   "cut1": P(500, 10000, 3500, "Filter end", 50)}),
+    "warm_pad": ("Warm pad", "Pad", "kit_poly", {"cut": P(300, 6000, 1800, "Cutoff", 50)}),
+    "granular_pad": ("Granular pad", "Pad", "kit_poly", {"density": P(10, 150, 60, "Density", 1), "bright": P(800, 9000, 4000, "Brightness", 100)}),
+    "air_pad": ("Air pad", "Pad", "kit_poly", {}),
+    "strings_legato": ("Strings", "Pad", "kit_poly", {"cut": P(600, 6000, 2600, "Cutoff", 50)}),
+    "brass": ("Brass", "Pad", "kit_poly", {"bright": P(0.3, 2, 1, "Brightness")}),
+    "dark_drone": ("Dark drone", "Pad", "kit_mono", {"cut": P(100, 2000, 500, "Cutoff", 10), "grit": P(0, 1, 0.3, "Grit")}),
+    "wah_chord": ("Wah guitar chord", "Pad", "fn_poly", {}),
+    "horn_stab": ("Horn stab", "Pad", "fn_poly", {"bright": P(0.3, 2, 1, "Brightness")}),
+}
+FN = {"funk_bass": lambda K, m, l, **p: toolkit.funk_bass(K, m, l),
+      "vibes": lambda K, m, l, **p: toolkit.vibes(K, m, l),
+      "rhodes": lambda K, n, l, **p: toolkit.rhodes(K, n, l),
+      "piano": lambda K, n, l, **p: toolkit.piano(K, n, l),
+      "wah_chord": lambda K, n, l, **p: toolkit.wah_chord(K, n, l),
+      "horn_stab": lambda K, n, l, **p: toolkit.horn_stab(K, n, l, **p),
+      "violin": lambda K, m, l, **p: expressive.e_violin_note(K, m, l, **p),
+      "guitar": lambda K, m, l, **p: expressive.e_guitar_note(K, m, l, **p),
+      "synth_piano": lambda K, m, l, **p: expressive.synth_piano_note(K, m, l, **p)}
+
+LINES = {
+    "acid": ("Acid (303)", {"cut": P(100, 2000, 500, "Cutoff", 10), "env_amt": P(0, 8000, 3500, "Envelope", 50),
+                            "q": P(1, 12, 6, "Resonance"), "drive": P(1, 6, 2.5, "Drive")}),
+    "reese": ("Reese bass", {"cut": P(200, 3000, 900, "Cutoff", 10), "q": P(0.7, 5, 2, "Resonance")}),
+    "sub": ("Sub line", {}),
+    "wobble": ("Wobble bass", {"rate_steps": P(1, 16, 4, "Wobble (steps)", 1), "cut1": P(500, 8000, 3000, "Filter top", 50),
+                               "q": P(1, 10, 4, "Resonance")}),
+    "fm": ("FM bass line", {"index": P(0, 6, 2.5, "FM index"), "ratio": P(0.5, 4, 1, "Ratio", 0.5)}),
+}
+
+DRUMS = {  # name: (label, factory(K, root_midi, params))
+    "kick": ("Kick", lambda K, r, p: K.kick(**p)), "kick909": ("Kick 909", lambda K, r, p: K.kick909(**p)),
+    "kick_dnb": ("Kick D&B", lambda K, r, p: K.kick_dnb(**p)),
+    "kick_808": ("Kick 808 (tuned)", lambda K, r, p: K.kick_sub_tail(r - 24, **p)),
+    "hard_kick": ("Hard kick (tuned)", lambda K, r, p: K.hard_kick(r - 24)),
+    "snare": ("Snare", lambda K, r, p: K.snare(**p)), "snare909": ("Snare 909", lambda K, r, p: K.snare909(**p)),
+    "snare_dnb": ("Snare D&B", lambda K, r, p: K.snare_dnb(**p)), "gated_snare": ("Gated snare", lambda K, r, p: K.gated_snare()),
+    "clap": ("Clap", lambda K, r, p: K.clap()), "clap808": ("Clap 808", lambda K, r, p: K.clap808()),
+    "rim": ("Rim", lambda K, r, p: K.rim()), "snap": ("Snap", lambda K, r, p: K.snap()),
+    "hat": ("Hat", lambda K, r, p: K.hat()), "hat909": ("Hat 909", lambda K, r, p: K.hat909()),
+    "ohat": ("Open hat", lambda K, r, p: K.ohat()), "ohat909": ("Open hat 909", lambda K, r, p: K.ohat909()),
+    "ride": ("Ride", lambda K, r, p: K.ride()), "shaker": ("Shaker", lambda K, r, p: K.shaker()),
+    "crash": ("Crash", lambda K, r, p: K.crash()), "tom": ("Tom", lambda K, r, p: K.tom()),
+    "tom_fm": ("FM tom", lambda K, r, p: K.tom_fm()), "taiko": ("Taiko", lambda K, r, p: K.taiko()),
+    "conga_hi": ("Conga high", lambda K, r, p: toolkit.conga(K, True)),
+    "conga_lo": ("Conga low", lambda K, r, p: toolkit.conga(K, False)),
+    "metal": ("Metal hit", lambda K, r, p: K.metal()), "perc_zap": ("Zap", lambda K, r, p: K.perc_zap()),
+    "impact": ("Impact", lambda K, r, p: K.impact()), "noise_burst": ("Noise burst", lambda K, r, p: K.noise_burst()),
+}
+
+FX = {  # type: (label, builder(amount 0..1) -> insert fn)
+    "saturate": ("Saturate", lambda a: fx.ins(fx.saturate, drive=1 + 4 * a, kind="tube", mix=0.3 + 0.7 * a)),
+    "fold": ("Wavefold", lambda a: fx.ins(fx.saturate, drive=1 + 3 * a, kind="fold", mix=0.2 + 0.6 * a)),
+    "bitcrush": ("Bitcrush", lambda a: fx.ins(fx.bitcrush, bits=int(16 - 12 * a), downsample=int(1 + 7 * a), mix=0.8)),
+    "chorus": ("Chorus", lambda a: fx.ins(fx.chorus, mix=0.15 + 0.6 * a)),
+    "phaser": ("Phaser", lambda a: fx.ins(fx.phaser, mix=0.2 + 0.6 * a)),
+    "flanger": ("Flanger", lambda a: fx.ins(fx.flanger, mix=0.2 + 0.6 * a)),
+    "widen": ("Widen", lambda a: fx.ins(fx.widen, amount=1 + a)),
+    "compress": ("Compressor", lambda a: fx.ins(fx.compressor, thresh=-6 - 24 * a, ratio=2 + 6 * a, makeup=6 * a)),
+    "pump": ("Pump", lambda a: fx.ins(fx.pump, depth=0.2 + 0.7 * a)),
+    "filter_lfo": ("Filter LFO", lambda a: fx.ins(fx.auto_filter, beats=2.0, lo=200 + 400 * (1 - a), hi=6000, q=1 + 3 * a)),
+    "tremolo": ("Tremolo", lambda a: fx.ins(fx.tremolo, beats=0.25, depth=0.2 + 0.7 * a)),
+    "lofi": ("Lo-fi radio", lambda a: fx.ins(fx.lofi_radio, amount=0.3 + 0.7 * a)),
+    "vinyl": ("Vinyl", lambda a: fx.ins(fx.vinyl, crackle=a, rumble=0.3 * a, wear=a)),
+    "octaver": ("Octaver", lambda a: fx.ins(fx.octaver, down=0.3 + 0.6 * a, mix=0.6)),
+    "exciter": ("Exciter", lambda a: fx.ins(fx.exciter, mix=0.05 + 0.3 * a)),
+    "mono_low": ("Mono lows", lambda a: fx.ins(fx.mono_below, freq=60 + 200 * a)),
+}
+
+LAYERS = ["harmony", "bass", "rhythm", "lead", "fx"]
+INTENSITY = {0: ["harmony"], 1: ["harmony", "bass"], 2: ["harmony", "bass", "rhythm", "fx"],
+             3: ["harmony", "bass", "rhythm", "fx", "lead"]}
+
+AUTO_PARAMS = {  # param: (label, kind for Track.automate, lo, hi, scale, curve)
+    "volume": ("Volume", "db", -30.0, 6.0, "lin", "lin"),
+    "lowpass": ("Low-pass filter", "lp", 150.0, 18000.0, "exp", "exp"),
+    "highpass": ("High-pass filter", "hp", 20.0, 3000.0, "exp", "exp"),
+    "reverb": ("Reverb amount", "send", 0.0, 1.0, "lin", "lin"),
+    "pan": ("Pan", "pan", -1.0, 1.0, "lin", "lin"),
+    "width": ("Stereo width", "width", 0.0, 2.0, "lin", "lin"),
+}
+AUTO_DEFAULT = {"volume": 30 / 36, "lowpass": 1.0, "highpass": 0.0, "reverb": 0.3, "pan": 0.5, "width": 0.5}
+
+
+def auto_value(param, v):
+    """Normalised 0..1 automation value -> engine value."""
+    _, _, lo, hi, scale, _ = AUTO_PARAMS[param]
+    v = min(max(float(v), 0.0), 1.0)
+    return lo * (hi / lo) ** v if scale == "exp" else lo + (hi - lo) * v
+
+
+SFX_LAYERS = {  # type: (label, params)
+    "laser": ("Laser", {"f0": P(200, 9000, 4000, "Start pitch", 10), "f1": P(40, 3000, 300, "End pitch", 10),
+                        "length": P(0.05, 2, 0.35, "Length (s)", 0.01), "fm": P(0, 3, 0.6, "Grit")}),
+    "zap": ("Zap", {"f0": P(200, 9000, 3000, "Start pitch", 10), "f1": P(40, 3000, 200, "End pitch", 10),
+                    "length": P(0.03, 1, 0.12, "Length (s)", 0.01)}),
+    "whoosh": ("Whoosh", {"length": P(0.2, 4, 1.2, "Length (s)", 0.01), "f0": P(100, 2000, 300, "Low", 10),
+                          "f1": P(1000, 14000, 6000, "High", 50)}),
+    "noise_burst": ("Noise burst", {"length": P(0.05, 3, 0.4, "Length (s)", 0.01), "lo": P(50, 4000, 500, "Low", 10),
+                                    "hi": P(1000, 16000, 8000, "High", 50)}),
+    "sweep_up": ("Sweep up", {"length": P(0.2, 8, 2, "Length (s)", 0.01), "f0": P(50, 2000, 200, "Start", 10),
+                              "f1": P(1000, 16000, 12000, "End", 50), "q": P(0.7, 8, 3, "Resonance")}),
+    "sweep_down": ("Sweep down", {"length": P(0.2, 8, 2, "Length (s)", 0.01), "f0": P(1000, 16000, 12000, "Start", 50),
+                                  "f1": P(50, 2000, 150, "End", 10), "q": P(0.7, 8, 3, "Resonance")}),
+    "sub_drop": ("Sub drop", {"length": P(0.2, 4, 1.5, "Length (s)", 0.01), "f0": P(40, 300, 110, "Start", 1),
+                              "f1": P(20, 120, 30, "End", 1)}),
+    "impact": ("Impact", {}),
+    "riser": ("Riser", {"length": P(0.3, 8, 2, "Length (s)", 0.01), "top": P(2000, 16000, 9000, "Top", 100)}),
+    "downlifter": ("Downlifter", {"length": P(0.3, 6, 2, "Length (s)", 0.01)}),
+    "crash": ("Crash", {"length": P(0.3, 4, 2.2, "Length (s)", 0.01)}),
+    "drum": ("Drum hit", {}),
+    "tone": ("Tone (instrument)", {"midi": P(24, 96, 72, "Pitch (MIDI)", 1), "length": P(0.05, 3, 0.4, "Length (s)", 0.01)}),
+}
+
+# ------------------------------------------------------------------ catalog
+
+
+def catalog():
+    return json.dumps({
+        "voices": [{"id": k, "label": v[0], "group": v[1], "poly": v[2].endswith("poly"), "params": v[3]}
+                   for k, v in VOICES.items()],
+        "lines": [{"id": k, "label": v[0], "params": v[1]} for k, v in LINES.items()],
+        "drums": [{"id": k, "label": v[0]} for k, v in DRUMS.items()],
+        "fx": [{"id": k, "label": v[0]} for k, v in FX.items()],
+        "modes": sorted(theory.SCALES), "scales": {k: list(v) for k, v in theory.SCALES.items()}, "layers": LAYERS,
+        "progressions": sorted(theory.PROGRESSIONS),
+        "auto": [{"id": k, "label": v[0], "lo": v[2], "hi": v[3], "scale": v[4], "default": AUTO_DEFAULT[k]}
+                 for k, v in AUTO_PARAMS.items()],
+        "sfx_layers": [{"id": k, "label": v[0], "params": v[1]} for k, v in SFX_LAYERS.items()],
+        "version": 2,
+    })
+
+
+# ------------------------------------------------------------------ helpers
+
+def _loads(x):
+    return json.loads(x) if isinstance(x, str) else x
+
+
+def _params(spec, given):
+    out = {}
+    for k, s in spec.items():
+        v = (given or {}).get(k, s["default"])
+        out[k] = int(round(float(v))) if float(s["step"]) >= 1 and float(s["step"]).is_integer() else float(v)
+    return out
+
+
+def _pattern_hits(pattern):
+    for i, ch in enumerate(pattern):
+        if ch in "Xx":
+            yield i, 1.0 if ch == "X" else 0.6
+
+
+def _crc(s):
+    import zlib
+    return zlib.crc32(str(s).encode()) & 0xFFFFFFFF
+
+
+def content(part, which="A"):
+    """The A pattern lives on the part itself; B (optional) in part["alt"]."""
+    if which == "B" and part.get("alt"):
+        return part["alt"]
+    return part
+
+
+def _bar_patterns(song, mode, part, total):
+    """Pattern ('A' / 'B') or None (silent) for every bar of the render."""
+    if mode != "song":
+        which = (song.get("view_patterns") or {}).get(part["id"], "A")
+        if which == "B" and not part.get("alt"):
+            which = "A"
+        return [which] * total
+    out = []
+    for sec in song["song"]["sections"]:
+        v = sec.get("parts", {}).get(part["id"], True)
+        v = "A" if v is True else None if v is False or v is None else v
+        if v == "B" and not part.get("alt"):
+            v = "A"
+        out += [v] * int(sec["bars"])
+    return (out + [None] * total)[:total]
+
+
+# ------------------------------------------------------------------ per-part render cache
+
+_CACHE = {}          # key -> (L float32, R float32, kicks, line_log)
+_CACHE_ORDER = []
+_CACHE_BYTES = [0]
+CACHE_LIMIT = 250 * 2 ** 20 if __import__("sys").platform == "emscripten" else 600 * 2 ** 20
+STATS = {"hits": 0, "misses": 0}
+
+
+def _cache_get(key):
+    v = _CACHE.get(key)
+    if v is not None:
+        _CACHE_ORDER.remove(key)
+        _CACHE_ORDER.append(key)
+        STATS["hits"] += 1
+    return v
+
+
+def _cache_put(key, val):
+    size = val[0].nbytes + val[1].nbytes
+    if size > CACHE_LIMIT // 3:
+        return
+    _CACHE[key] = val
+    _CACHE_ORDER.append(key)
+    _CACHE_BYTES[0] += size
+    while _CACHE_BYTES[0] > CACHE_LIMIT and _CACHE_ORDER:
+        old = _CACHE_ORDER.pop(0)
+        o = _CACHE.pop(old)
+        _CACHE_BYTES[0] -= o[0].nbytes + o[1].nbytes
+
+
+def clear_cache():
+    _CACHE.clear()
+    _CACHE_ORDER.clear()
+    _CACHE_BYTES[0] = 0
+
+
+MIX_ONLY = {"gain", "pan", "send", "duck", "fx", "mute", "solo", "layer", "name", "auto"}
+
+
+def _part_key(song, part, bar_pats, total, salt=0):
+    sig = {k: v for k, v in part.items() if k not in MIX_ONLY}
+    return json.dumps([sig, bar_pats, song["bpm"], song["bars"], song.get("swing", 0), song.get("seed", 1), salt,
+                       song["key"]["root"], total], sort_keys=True, separators=(",", ":"))
+
+
+def _compose_part(T, K, song, part, bus, bar_pats, total):
+    """Write one part into T's bus `bus`."""
+    root = int(song["key"]["root"])
+    loop_bars = int(song["bars"])
+    steps_loop = loop_bars * 16
+    kind = part["kind"]
+    reps = range(int(np.ceil(total / loop_bars)))
+
+    def pat_at(step):
+        b = int(step // 16)
+        return bar_pats[b] if 0 <= b < total else None
+
+    if kind == "drums":
+        for which in ("A", "B"):
+            if which not in bar_pats:
+                continue
+            for row in content(part, which).get("rows", []):
+                if row.get("sound") not in DRUMS:
+                    continue
+                snd = DRUMS[row["sound"]][1](K, root, row.get("params") or {})
+                rg = float(row.get("gain", 1.0))
+                is_kick = row["sound"].startswith("kick") or row["sound"] == "hard_kick"
+                for r in reps:
+                    for i, acc in _pattern_hits(row["pattern"][:steps_loop]):
+                        st = r * steps_loop + i
+                        if pat_at(st) == which:
+                            if is_kick:
+                                T.kicks.append(T.smp(st))
+                            T.add(bus, snd, st, rg * acc)
+    elif kind == "notes":
+        vid = part.get("voice")
+        if vid not in VOICES:
+            return
+        label, group, call, spec = VOICES[vid]
+        prm = _params(spec, part.get("params"))
+        cache = {}
+        for which in ("A", "B"):
+            if which not in bar_pats:
+                continue
+            groups = {}
+            for n in content(part, which).get("notes", []):
+                st, ln, m = float(n[0]), float(n[1]), int(n[2])
+                vel = float(n[3]) if len(n) > 3 else 0.8
+                if st >= steps_loop or ln <= 0:
+                    continue
+                k = (st, ln) if call.endswith("poly") else (st, ln, m)
+                groups.setdefault(k, []).append((m, vel))
+            for key_, ms in groups.items():
+                st, ln = key_[0], key_[1]
+                length = ln * T.step * 1.02
+                notes = sorted(m for m, _ in ms)
+                vel = max(v for _, v in ms)
+                ck = (tuple(notes), round(ln, 3))
+                if ck not in cache:
+                    if call == "kit_mono":
+                        cache[ck] = getattr(K, vid)(notes[0], length, **prm)
+                    elif call == "kit_poly":
+                        cache[ck] = getattr(K, vid)(notes, length, **prm)
+                    else:
+                        cache[ck] = FN[vid](K, notes if call == "fn_poly" else notes[0], length, **prm)
+                for r in reps:
+                    if pat_at(r * steps_loop + st) == which:
+                        T.add(bus, cache[ck], r * steps_loop + st, vel)
+    elif kind == "line":
+        vid = part.get("voice")
+        if vid not in LINES:
+            return
+        prm = _params(LINES[vid][1], part.get("params"))
+        ln_notes = []
+        for which in ("A", "B"):
+            if which not in bar_pats:
+                continue
+            for r in reps:
+                for n in content(part, which).get("notes", []):
+                    st = r * steps_loop + float(n[0])
+                    if float(n[0]) < steps_loop and pat_at(st) == which:
+                        ln_notes.append((st, float(n[1]), int(n[2]), float(n[3]) if len(n) > 3 else 0.8,
+                                         int(n[4]) if len(n) > 4 else 0))
+        ln_notes.sort()
+        if not ln_notes:
+            return
+        if vid == "acid":
+            T.add_full(bus, *instruments.acid_line(T, ln_notes, prm["cut"], prm["env_amt"], 7.0, prm["q"], prm["drive"],
+                                                   gain=0.22))
+        elif vid == "reese":
+            T.add_full(bus, toolkit.reese_line(T, ln_notes, prm["cut"], 2.0, prm["q"], 0.3))
+        elif vid == "sub":
+            T.add_full(bus, toolkit.sub_line(T, ln_notes, 0.5))
+        elif vid == "wobble":
+            T.add_full(bus, *instruments.wobble_line(T, ln_notes, prm["rate_steps"], 200, prm["cut1"], prm["q"]))
+        elif vid == "fm":
+            T.add_full(bus, *instruments.fm_bass_line(T, ln_notes, prm["index"], prm["ratio"], 0.35))
+    elif kind == "break":
+        B = toolkit.Break(T, K, tune=float(part.get("tune", 1.0)), swing=float(song.get("swing", 0)),
+                          flavour=int(part.get("flavour", 0)))
+        for bar in range(total):
+            which = bar_pats[bar]
+            if which is None:
+                continue
+            modes = content(part, which).get("bars_mode") or ["straight"]
+            m = modes[(bar % loop_bars) % len(modes)]
+            if m == "off":
+                continue
+            seq = {"straight": lambda b: toolkit.Break.straight(b),
+                   "chop": lambda b: toolkit.Break.chop(b, T.rng, 0.35),
+                   "halftime": lambda b: toolkit.Break.halftime(b)}.get(m, toolkit.Break.straight)(bar)
+            B.play(bar, seq, 1.0, bus=bus)
+
+
+def _mix_settings(part, bus, gains, sends, delays, sc, pans, inserts):
+    gains[bus] = float(part.get("gain", 0.8))
+    if part.get("pan"):
+        pans[bus] = float(part["pan"])
+    snd = part.get("send") or {}
+    if snd.get("verb"):
+        sends[bus] = float(snd["verb"])
+    if snd.get("echo"):
+        delays[bus] = (3, 0.35, float(snd["echo"]))
+    if part.get("duck"):
+        sc[bus] = float(part["duck"])
+    ins = [FX[f["type"]][1](float(f.get("amount", 0.5))) for f in part.get("fx", []) or [] if f.get("type") in FX]
+    if ins:
+        inserts[bus] = ins
+
+
+def _automation(T, song, mode, part, bus, total, sends):
+    """Loop automation (part['auto'], steps within the loop, repeated) + song automation (bars)."""
+    steps_loop = int(song["bars"]) * 16
+    lanes = []
+    for lane in part.get("auto") or []:
+        pts = lane.get("points") or []
+        if lane.get("param") in AUTO_PARAMS and pts:
+            reps = int(np.ceil(total / int(song["bars"])))
+            lanes.append((lane["param"], [(r * steps_loop + float(s), v) for r in range(reps) for s, v in pts]))
+    if mode == "song":
+        for lane in (song.get("song") or {}).get("automation") or []:
+            if lane.get("part") == part["id"] and lane.get("param") in AUTO_PARAMS and lane.get("points"):
+                lanes.append((lane["param"], [(float(b) * 16, v) for b, v in lane["points"]]))
+    for param, pts in lanes:
+        _, kind, *_r, curve = AUTO_PARAMS[param]
+        pts = sorted((min(max(s, 0), total * 16 - 0.01), auto_value(param, v)) for s, v in pts)
+        if param == "reverb":
+            sends[bus] = 1.0  # automation sets the absolute amount
+        T.automate(bus, kind, pts, curve)
+
+
+def build(song, mode="loop", only=None, seed_offset=0, use_cache=True):
+    """Compose the song into a Track. Returns (T, render_kwargs, part_of_bus)."""
+    loop_bars = int(song["bars"])
+    plan = (song.get("song") or {}).get("sections") if mode == "song" else None
+    total = sum(int(s["bars"]) for s in plan) if plan else loop_bars
+    seed = int(song.get("seed", 1)) + seed_offset
+    T = Track(float(song["bpm"]), total, seed, float(song.get("swing", 0)))
+    song_rng = T.rng
+    gains, sends, delays, sc, pans, inserts, bus_of = {}, {}, {}, {}, {}, {}, {}
+    parts = song["parts"]
+    soloing = any(p.get("solo") for p in parts)
+    for p in parts:
+        if p.get("mute") or (soloing and not p.get("solo")):
+            continue
+        if only is not None and p["id"] not in only:
+            continue
+        bus = f"p_{p['id']}"
+        bar_pats = _bar_patterns(song, mode, p, total)
+        if not any(bar_pats):
+            continue
+        key = _part_key(song, p, bar_pats, total, seed_offset) if use_cache else None
+        hit = _cache_get(key) if key else None
+        if hit is not None:
+            L, R, kicks, line_log = hit
+            T.buses[bus] = [L.astype(np.float64), R.astype(np.float64)]
+            T.kicks += list(kicks)
+        else:
+            T.rng = np.random.default_rng([seed, _crc(p["id"])])  # each part has its own randomness
+            K = Kit(T.rng)
+            n_k = len(T.kicks)
+            _compose_part(T, K, song, p, bus, bar_pats, total)
+            T.rng = song_rng
+            if bus not in T.buses:
+                continue
+            if key:
+                _cache_put(key, (T.buses[bus][0].astype(np.float32), T.buses[bus][1].astype(np.float32),
+                                 tuple(T.kicks[n_k:]), None))
+                STATS["misses"] += 1
+        bus_of[bus] = p
+        _mix_settings(p, bus, gains, sends, delays, sc, pans, inserts)
+        _automation(T, song, mode, p, bus, total, sends)
+
+    if mode == "song" and (song.get("song") or {}).get("transitions", True) and plan:
+        K = Kit(np.random.default_rng([seed, 99]))
+        root = int(song["key"]["root"])
+        b = 0
+        for i, sec in enumerate(plan):
+            st = b * 16
+            typ = sec.get("type", "")
+            if i > 0:
+                T.add("p_transitions", K.crash(2.4), st, 0.5)
+            if typ == "build":
+                T.add("p_transitions", K.riser(int(sec["bars"]) * 16 * T.step, 10000), st, 0.55)
+            if typ == "drop" and i > 0:
+                T.add("p_transitions", K.impact(), st, 0.7)
+                T.add("p_transitions", K.sub_drop(1.6, float(core.hz(root - 12)), 30), st, 0.6)
+            b += int(sec["bars"])
+        if "p_transitions" in T.buses:
+            gains["p_transitions"] = 0.8
+            sends["p_transitions"] = 0.4
+    T.rng = song_rng
+    sections, b = [], 0
+    for s in plan or []:
+        T.section(s["name"], b)
+        sections.append([s["name"], b])
+        b += int(s["bars"])
+    kw = dict(gains=gains, sends=sends, delays=delays, sc=sc, pans=pans, inserts=inserts,
+              verb=float((song.get("mix") or {}).get("verb", 2.2)))
+    return T, kw, bus_of
+
+
+def _render_T(T, kw, solo=None, stem_scale=None):
+    st = getattr(T, "_st0", None)
+    if st is None:
+        T._st0 = st = T.rng.bit_generator.state
+    T.rng.bit_generator.state = st
+    out = {}
+    core.RENDER_TAPS.append(lambda t, L, R: out.update(L=L.copy(), R=R.copy()))
+    old = core.SOLO, core.STEM_SCALE
+    core.SOLO, core.STEM_SCALE = solo, stem_scale
+    try:
+        core.Track.render(T, "/tmp/_web_render.wav", **kw)
+    finally:
+        core.RENDER_TAPS.pop()
+        core.SOLO, core.STEM_SCALE = old
+    return out["L"], out["R"]
+
+
+def _deliver(L, R, song, style=None, target=None):
+    """Mastering + loudness to target (game default -16 LUFS, -1 dBTP)."""
+    import studio
+    mix = song.get("mix") or {}
+    style = style or mix.get("master", "game")
+    if style and style != "off":
+        L, R = fx.master_chain(L, R, style)
+    target = mix.get("lufs", -16.0) if target is None else target
+    if target is not None:
+        lv = studio.lufs(L, R)
+        if np.isfinite(lv):
+            g = 10 ** ((float(target) - lv) / 20)
+            L, R = L * g, R * g
+        if studio.true_peak(L, R) > -1.0:
+            L, R = fx.limiter(L, R, ceiling=-1.3)
+    return L, R
+
+
+def _stats(L, R, bpm, loop=True):
+    import studio
+    lv = studio.lufs(L, R)
+    out = {"lufs": round(lv, 2) if np.isfinite(lv) else None, "true_peak": round(studio.true_peak(L, R), 2),
+           "seconds": round(len(L) / SR, 3), "samples": len(L),
+           "correlation": round(float(np.corrcoef(L, R)[0, 1]) if np.std(L) > 1e-9 else 1.0, 3)}
+    if loop:
+        out["seam_ok"] = bool(studio.seam(L, R, bpm)["ok"])
+    return out
+
+
+def _meters(T, kw, bus_of, scale=1.0, rate=20):
+    """Approximate level per part over time (0..255 = -48..0 dBFS), after the part's fader and the mix's loudness
+    scaling (before reverb, so a meter shows the part itself)."""
+    hop = int(SR / rate)
+    out = {}
+    for bus, p in bus_of.items():
+        L, R = T.buses[bus]
+        g = kw["gains"].get(bus, 1.0) * scale
+        n = len(L) // hop
+        if n == 0:
+            continue
+        x = (np.abs(L[:n * hop]) + np.abs(R[:n * hop])).reshape(n, hop).max(1) * 0.5 * g
+        db = 20 * np.log10(np.maximum(x, 1e-6))
+        out[p["id"]] = np.clip((db + 48) / 48 * 255, 0, 255).astype(int).tolist()
+    return out
+
+
+def render(song_json, mode="loop"):
+    song = _loads(song_json)
+    T, kw, bus_of = build(song, mode)
+    if not T.buses:
+        n = T.n
+        return {"L": np.zeros(n, np.float32), "R": np.zeros(n, np.float32),
+                "stats": json.dumps({"lufs": None, "true_peak": None, "seconds": n / SR, "samples": n, "seam_ok": True,
+                                     "correlation": 1.0, "empty": True, "meters": {}})}
+    dry = sum(T.buses[b][0] * kw["gains"].get(b, 1.0) for b in bus_of)  # what the faders send to the mix
+    L, R = _render_T(T, kw)
+    L2, R2 = _deliver(L, R, song)
+    scale = float(np.sqrt((L2 ** 2).mean() + 1e-20) / np.sqrt((np.asarray(dry) ** 2).mean() + 1e-20)) \
+        if np.ndim(dry) else 1.0
+    st = _stats(L2, R2, T.bpm)
+    st["meters"] = _meters(T, kw, bus_of, scale)
+    st["meter_rate"] = 20
+    st["cache"] = dict(STATS)
+    st["sections"] = [[s, b] for s, b in getattr(T, "sections", [])]
+    return {"L": L2.astype(np.float32), "R": R2.astype(np.float32), "stats": json.dumps(st)}
+
+
+# ------------------------------------------------------------------ audition (instant preview of one note / hit)
+
+def audition(song_json, part_id, midi=60, row=0, vel=0.8, which="A", length_steps=2):
+    """Render one note (or one drum hit) of a part, dry-ish, for instant feedback while editing."""
+    song = _loads(song_json)
+    part = next(p for p in song["parts"] if p["id"] == part_id)
+    T = Track(float(song["bpm"]), 1, int(song.get("seed", 1)))
+    K = Kit(np.random.default_rng([int(song.get("seed", 1)), _crc(part_id)]))
+    root = int(song["key"]["root"])
+    kind = part["kind"]
+    length = max(float(length_steps), 1.0) * T.step
+    if kind == "drums":
+        rows = content(part, which).get("rows", [])
+        r = rows[int(row)] if 0 <= int(row) < len(rows) else None
+        x = DRUMS[r["sound"]][1](K, root, r.get("params") or {}) if r and r["sound"] in DRUMS else np.zeros(100)
+    elif kind == "notes" and part.get("voice") in VOICES:
+        label, group, call, spec = VOICES[part["voice"]]
+        prm = _params(spec, part.get("params"))
+        if call == "kit_mono":
+            x = getattr(K, part["voice"])(int(midi), length, **prm)
+        elif call == "kit_poly":
+            x = getattr(K, part["voice"])([int(midi)], length, **prm)
+        else:
+            x = FN[part["voice"]](K, [int(midi)] if call == "fn_poly" else int(midi), length, **prm)
+    elif kind == "line" and part.get("voice") in LINES:
+        T2 = Track(float(song["bpm"]), 1, 1)
+        ns = [(0, max(float(length_steps), 1.0), int(midi), 1.0, 0)]
+        prm = _params(LINES[part["voice"]][1], part.get("params"))
+        v = part["voice"]
+        if v == "acid":
+            x = instruments.acid_line(T2, ns, prm["cut"], prm["env_amt"], 7.0, prm["q"], prm["drive"], gain=0.22)[0]
+        elif v == "reese":
+            x = toolkit.reese_line(T2, ns, prm["cut"], 2.0, prm["q"], 0.3)
+        elif v == "sub":
+            x = toolkit.sub_line(T2, ns, 0.5)
+        elif v == "wobble":
+            x = instruments.wobble_line(T2, ns, prm["rate_steps"], 200, prm["cut1"], prm["q"])[0]
+        else:
+            x = instruments.fm_bass_line(T2, ns, prm["index"], prm["ratio"], 0.35)[0]
+        x = x[: int((length + 0.2) * SR)]
+    elif kind == "break":
+        B = toolkit.Break(T, K, tune=float(part.get("tune", 1.0)), flavour=int(part.get("flavour", 0)))
+        x = B.slice(int(row) % 32)
+    else:
+        x = np.zeros(100)
+    x = np.asarray(x, float)
+    if x.ndim > 1:
+        x = x[0]
+    x = x[: int(2.5 * SR)]
+    pk = np.abs(x).max()
+    if pk > 0:
+        x = x / pk * 0.5 * float(vel) ** 0.5
+    f = min(len(x), int(0.01 * SR))
+    if f:
+        x[-f:] *= np.linspace(1, 0, f)
+    pan = float(part.get("pan", 0))
+    L, R = x * min(1, 1 - pan), x * min(1, 1 + pan)
+    return {"L": L.astype(np.float32), "R": R.astype(np.float32), "stats": "{}"}
+
+
+# ------------------------------------------------------------------ ideas (seeded suggestions that fit the song)
+
+MINOR_LIKE = ("minor", "aeolian", "dorian", "phrygian", "harmonic", "harmonic_minor", "melodic_minor", "locrian",
+              "phrygian_dominant", "hungarian_minor", "neapolitan_minor", "minor_pent", "blues", "in_sen",
+              "hirajoshi", "egyptian", "double_harmonic")
+PROG_MINOR = ["epic", "andalusian", "aeolian_climb", "dark_drive", "requiem", "synthwave", "dnb_roller",
+              "minor_plagal", "outrun", "hardstyle", "dorian_funk", "minor_251", "phrygian_menace"]
+PROG_MAJOR = ["heroic", "trance_anthem", "jazz_251", "neo_soul"]
+
+
+def _key(song):
+    root = int(song["key"]["root"])
+    while root > 59:
+        root -= 12
+    while root < 48:
+        root += 12
+    return theory.Scale(root, song["key"]["mode"])
+
+
+def _chords_in(song, exclude=None):
+    """Chords from the song's chord part (the harmony part with the most simultaneous notes), in time order."""
+    best, best_poly = None, 1
+    for p in song["parts"]:
+        if p["id"] == exclude or p["kind"] != "notes" or not p.get("notes"):
+            continue
+        by = {}
+        for n in p["notes"]:
+            by.setdefault(float(n[0]), []).append(int(n[2]))
+        poly = max(len(v) for v in by.values())
+        if poly > best_poly:
+            best, best_poly = by, poly
+    if not best:
+        return None
+    starts = sorted(best)
+    return [(s, sorted(set(best[s]))) for s in starts if len(best[s]) >= 2]
+
+
+def _chord_per_span(song, chords, span):
+    """One chord per `span` steps across the loop (the chord sounding at each span start)."""
+    steps = int(song["bars"]) * 16
+    out = []
+    for s in range(0, steps, span):
+        cur = None
+        for st, ch in chords:
+            if st <= s + 0.01:
+                cur = ch
+        out.append(cur or chords[0][1])
+    return out
+
+
+def suggest(song_json, part_id, kind, variation=0):
+    """kind: chords | bass | melody | beat. Returns JSON of the new content for the part: {"notes": [...]} or
+    {"rows": [...]}. Each variation number gives a different idea; the project's seed makes them its own."""
+    song = _loads(song_json)
+    part = next(p for p in song["parts"] if p["id"] == part_id)
+    rng = np.random.default_rng([int(song.get("seed", 1)), _crc(part_id), _crc(kind), int(variation)])
+    k = _key(song)
+    bars = int(song["bars"])
+    steps = bars * 16
+    minor = song["key"]["mode"] in MINOR_LIKE or 3 in k.sc[:3]
+    bpc = 1 if bars <= 2 else int(rng.choice([1, 2]))
+    if kind == "chords":
+        prog = str(rng.choice(PROG_MINOR if minor else PROG_MAJOR))
+        try:
+            chords = theory.progression(prog, k, 0)
+        except Exception:
+            chords = [k.triad(d) for d in (0, 5, 3, 4)]
+        center = 64 if part.get("layer") != "bass" else 48
+        chords = theory.voice_lead(chords, center=center, spread=(center - 10, center + 14))
+        style = int(rng.integers(0, 4))
+        bar_rhythms = [None, [(0, 3), (6, 2), (10, 3)], [(2, 2), (6, 2), (10, 2), (14, 2)], [(0, 6), (8, 6)]]
+        notes = []
+        for i, s in enumerate(range(0, steps, 16 * bpc)):
+            ch = chords[i % len(chords)]
+            if style == 0:  # held chords
+                hits = [(s, min(16 * bpc, steps - s))]
+            else:
+                hits = [(s + b * 16 + rs, rl) for b in range(bpc) for rs, rl in bar_rhythms[style] if s + b * 16 + rs < steps]
+            for st, ln in hits:
+                for m in ch:
+                    notes.append([float(st), float(ln), int(m), 0.75])
+        return json.dumps({"notes": _dedupe(notes), "idea": f"Progression: {prog.replace('_', ' ')}"})
+    if kind == "bass":
+        found = _chords_in(song, exclude=part_id)
+        span = 16 * bpc
+        roots = [min(ch) for ch in _chord_per_span(song, found, span)] if found else \
+            [ch[0] for ch in theory.progression(str(rng.choice(PROG_MINOR if minor else PROG_MAJOR)), k, 0)]
+        roots = [r - 12 * ((r - 36) // 12) for r in roots]  # into the 36..47 range
+        fast = float(song["bpm"]) >= 150
+        styles = ["rolling", "reese_hold", "808_slide", "dubstep"] if fast else \
+            ["offbeat", "sixteenths", "synthwave", "walking", "gallop", "acid", "808_slide"]
+        style = str(rng.choice(styles))
+        line = theory.bassline(k, roots, bars, style, start_bar=0, bars_per_chord=bpc if found is None else 1,
+                               rng=rng, fill_prob=0.08) if found is None else \
+            [n for b in range(bars) for n in theory.bassline(k, [roots[(b * 16) // span % len(roots)]], 1, style,
+                                                              start_bar=b, bars_per_chord=1, rng=rng, fill_prob=0.08)]
+        notes = []
+        for st, ln, m, ac, sl in line:
+            if st < steps:
+                n = [float(st), float(min(ln, steps - st)), int(m), round(0.55 + 0.45 * float(ac), 2)]
+                if part["kind"] == "line":
+                    n.append(int(sl))
+                notes.append(n)
+        notes = _fit(notes, k, (lambda st: _sounding(found, st, steps)) if found else None)
+        return json.dumps({"notes": notes, "idea": f"Bass style: {style.replace('_', ' ')}"
+                           + (" (follows your chords)" if found else "")})
+    if kind == "melody":
+        found = _chords_in(song, exclude=part_id)
+        if found:
+            span = 16 * bpc
+            chords = _chord_per_span(song, found, span)
+        else:
+            chords = theory.progression(str(rng.choice(PROG_MINOR if minor else PROG_MAJOR)), k, 0)
+        bpm = float(song["bpm"])
+        rhythms = ["anthem", "sparse", "syncopated"] if bpm >= 150 else ["driving", "syncopated", "anthem",
+                                                                          "triplet_feel", "trance"]
+        rhythm = str(rng.choice(rhythms))
+        octave = 0 if part.get("layer") == "bass" else 1
+        mel = theory.melody(k, chords, bars, rng, rhythm, 0, octave, bars_per_chord=bpc, motif_bars=min(2, bars))
+        notes = [[float(st), float(ln), int(m), round(float(0.65 + 0.3 * rng.random()), 2)] for st, ln, m in mel
+                 if st < steps]
+        # chord tones outside the key are fine only when a real chord part in the song plays them
+        notes = _fit(notes, k, (lambda st: _sounding(found, st, steps)) if found else None)
+        return json.dumps({"notes": notes, "idea": f"Melody rhythm: {rhythm.replace('_', ' ')}"
+                           + (" (over your chords)" if found else "")})
+    if kind == "beat":
+        bpm = float(song["bpm"])
+        rows = content(part).get("rows") or []
+        sounds = [r["sound"] for r in rows]
+
+        def pick(role, default):
+            for s in sounds:
+                if role in s:
+                    return s
+            return default
+        kick, snare = pick("kick", "kick"), pick("snare", pick("clap", "snare"))
+        hat, ohat = pick("hat", "hat"), pick("ohat", "ohat")
+        if bpm >= 150:
+            kp = [str(rng.choice(["X.........X.....", "X.........X..x..", "X......X..X.....", "X.X.......X....."]))]
+            sp = "....X.......X..."
+            hp = str(rng.choice(["x.x.x.x.x.x.x.x.", "x.xxx.x.x.xxx.x.", "..x...x...x...x."]))
+        elif bpm >= 112:
+            four = rng.random() < 0.65
+            kp = ["X...X...X...X..."] if four else [str(rng.choice(["X.....X...X.....", "X..X......X.X..."]))]
+            sp = "....X.......X..."
+            hp = str(rng.choice(["..x...x...x...x.", "x.x.x.x.x.x.x.x.", "xxxxxxxxxxxxxxxx"]))
+        else:
+            kp = [str(rng.choice(["X.......X.X.....", "X..X....X.......", "X......X..X....."]))]
+            sp = str(rng.choice(["....X.......X...", "........X......."]))
+            hp = str(rng.choice(["x.x.x.x.x.x.x.x.", "x.xxx.x.x.x.xxx."]))
+        out = []
+        for i in range(bars):
+            out.append(theory.mutate(kp[0], rng, 0.08).replace("o", "x"))
+        kick_pat = "".join(out)
+        snare_pat = "".join(sp if not (i == bars - 1 and bars > 1 and rng.random() < 0.6) else
+                            sp[:12] + str(rng.choice(["X.xX", "xxXX", "..xX"])) for i in range(bars))
+        hat_pat = "".join(theory.mutate(hp, rng, 0.12).replace("o", "x") for _ in range(bars))
+        new = [{"sound": kick, "pattern": kick_pat, "gain": 1.0}, {"sound": snare, "pattern": snare_pat, "gain": 0.9},
+               {"sound": hat, "pattern": hat_pat, "gain": 0.5}]
+        if rng.random() < 0.6:
+            new.append({"sound": ohat, "pattern": theory.euclid(int(rng.integers(2, 5)), 16,
+                                                                int(rng.integers(0, 4))) * bars, "gain": 0.4})
+        keep = [r for r in rows if r["sound"] not in {x["sound"] for x in new}]
+        for r in keep:  # extra sounds of the user's get a euclidean pattern
+            r = dict(r)
+            r["pattern"] = theory.euclid(int(rng.integers(2, 6)), 16, int(rng.integers(0, 8))) * bars
+            new.append(r)
+        return json.dumps({"rows": new, "idea": "Beat for " + ("fast tempos" if bpm >= 150 else
+                                                                 "mid tempos" if bpm >= 112 else "slow tempos")})
+    raise ValueError(f"unknown idea kind {kind!r}")
+
+
+def _sounding(found, step, loop_steps):
+    """The chord (from the song's chord part) sounding at `step`."""
+    step = step % loop_steps
+    cur = found[-1][1]
+    for st, ch in found:
+        if st <= step + 0.01:
+            cur = ch
+    return cur
+
+
+def _fit(notes, k, chord_at=None):
+    """Snap notes that are neither in the key nor in the chord sounding at that moment to the nearest that is.
+    chord_at(step) -> list of midi notes (or None)."""
+    scale = {(k.root + i) % 12 for i in k.sc}
+    out = []
+    for n in notes:
+        allowed = set(scale)
+        if chord_at:
+            allowed |= {m % 12 for m in (chord_at(n[0]) or [])}
+        m = int(n[2])
+        if m % 12 not in allowed:
+            for d in (-1, 1, -2, 2):
+                if (m + d) % 12 in allowed:
+                    m += d
+                    break
+        out.append([n[0], n[1], m] + list(n[3:]))
+    return out
+
+
+def _dedupe(notes):
+    seen, out = set(), []
+    for n in notes:
+        k = (n[0], n[2])
+        if k not in seen:
+            seen.add(k)
+            out.append(n)
+    return out
+
+
+# ------------------------------------------------------------------ cues (one-shot musical stingers in the song's key/tempo)
+
+def _one_shot(song, parts, content_bars, tail_s=3.0, seed_salt=7):
+    """Render parts non-circularly: content first, silence for the tail, trimmed and loudness-matched."""
+    import studio
+    bars = int(np.ceil(content_bars)) + int(np.ceil(tail_s / (240 / float(song["bpm"])))) + 1
+    s2 = dict(song, parts=parts, bars=bars, swing=song.get("swing", 0))
+    s2["seed"] = int(song.get("seed", 1)) + seed_salt
+    s2.pop("view_patterns", None)
+    # notes / patterns are authored over content bars: pad drum patterns so the tail stays silent
+    for p in s2["parts"]:
+        for r in p.get("rows", []) or []:
+            r["pattern"] = (r["pattern"] + "." * (bars * 16))[: bars * 16]
+        if p.get("bars_mode"):
+            p["bars_mode"] = (list(p["bars_mode"]) + ["off"] * bars)[:bars]
+    T, kw, bus_of = build(s2, "loop", use_cache=False)
+    if not T.buses:
+        return np.zeros(SR // 10), np.zeros(SR // 10)
+    content_n = int(content_bars * 16 * T.step * SR)
+    kw["target_rms"] = 0.2 * np.sqrt(max(content_n + 1.5 * SR, 1) / T.n)
+    L, R = _render_T(T, kw)
+    mag = np.maximum(np.abs(L), np.abs(R))
+    thr = mag.max() * 10 ** (-50 / 20)
+    nz = np.where(mag > thr)[0]
+    end = max(int(nz[-1]) + 1 if len(nz) else content_n, content_n)
+    L, R = L[:end].copy(), R[:end].copy()
+    f = min(int(0.25 * SR), len(L))
+    env = np.linspace(1, 0, f) ** 2
+    L[-f:] *= env
+    R[-f:] *= env
+    L[:16] *= np.linspace(0, 1, 16)
+    R[:16] *= np.linspace(0, 1, 16)
+    target = (song.get("mix") or {}).get("lufs", -16.0)
+    lv = studio.lufs(L, R)
+    if np.isfinite(lv):
+        g = 10 ** ((float(target) - lv) / 20)
+        L, R = L * g, R * g
+    if studio.true_peak(L, R) > -1.0:
+        pad = int(0.2 * SR)
+        a, b = fx.limiter(np.concatenate([L, np.zeros(pad)]), np.concatenate([R, np.zeros(pad)]), ceiling=-1.3)
+        L, R = a[:len(L)], b[:len(R)]
+    return L, R
+
+
+def render_cue(song_json, cue_id):
+    song = _loads(song_json)
+    cue = next(c for c in song.get("cues", []) if c["id"] == cue_id)
+    parts = json.loads(json.dumps(cue.get("parts", [])))
+    L, R = _one_shot(song, parts, float(cue.get("bars", 1)))
+    st = _stats(L, R, float(song["bpm"]), loop=False)
+    st["content_bars"] = float(cue.get("bars", 1))
+    return {"L": L.astype(np.float32), "R": R.astype(np.float32), "stats": json.dumps(st)}
+
+
+# ------------------------------------------------------------------ sound effects designer
+
+def _sfx_layer(K, layer, song):
+    t = layer.get("type")
+    prm = _params(SFX_LAYERS[t][1], layer.get("params")) if t in SFX_LAYERS else {}
+    root = int(song["key"]["root"])
+    if t == "laser":
+        return K.laser(prm["f0"], prm["f1"], prm["length"], prm["fm"])
+    if t == "zap":
+        return K.perc_zap(prm["f0"], prm["f1"], prm["length"])
+    if t == "whoosh":
+        return K.whoosh(prm["length"], prm["f0"], prm["f1"])
+    if t == "noise_burst":
+        return K.noise_burst(prm["length"], prm["lo"], prm["hi"])
+    if t == "sweep_up":
+        return K.sweep_up(prm["length"], prm["f0"], prm["f1"], prm["q"])
+    if t == "sweep_down":
+        return K.sweep_down(prm["length"], prm["f0"], prm["f1"], prm["q"])
+    if t == "sub_drop":
+        return K.sub_drop(prm["length"], prm["f0"], prm["f1"])
+    if t == "impact":
+        return K.impact()
+    if t == "riser":
+        return K.riser(prm["length"], prm["top"])
+    if t == "downlifter":
+        return K.downlifter(prm["length"])
+    if t == "crash":
+        return K.crash(prm["length"])
+    if t == "drum":
+        s = layer.get("sound", "kick")
+        return DRUMS[s][1](K, root, {}) if s in DRUMS else np.zeros(100)
+    if t == "tone":
+        v = layer.get("voice", "pluck")
+        if v not in VOICES:
+            return np.zeros(100)
+        _, _, call, spec = VOICES[v]
+        vp = _params(spec, layer.get("voice_params"))
+        m, ln = int(prm["midi"]), float(prm["length"])
+        if call == "kit_mono":
+            return getattr(K, v)(m, ln, **vp)
+        if call == "kit_poly":
+            return getattr(K, v)([m], ln, **vp)
+        return FN[v](K, [m] if call == "fn_poly" else m, ln, **vp)
+    return np.zeros(100)
+
+
+def render_sfx(song_json, sfx_id):
+    """One sound effect: layers (each with start time, level, pitch shift), then optional crush and reverb."""
+    import sfxkit
+    song = _loads(song_json)
+    sx = next(s for s in song.get("sfx", []) if s["id"] == sfx_id)
+    K = Kit(np.random.default_rng([int(song.get("seed", 1)), _crc(sfx_id), int(sx.get("variation", 0))]))
+    pieces = []
+    for layer in sx.get("layers", []):
+        x = np.asarray(_sfx_layer(K, layer, song), float)
+        if x.ndim > 1:
+            x = x[0]
+        semis = float(layer.get("pitch", 0))
+        if semis:
+            r = 2 ** (semis / 12)
+            x = np.interp(np.arange(0, len(x) - 1, r), np.arange(len(x)), x)
+        pieces.append((int(float(layer.get("start", 0)) / 1000 * SR), x * float(layer.get("gain", 0.8))))
+    if not pieces:
+        z = np.zeros(SR // 10, np.float32)
+        return {"L": z, "R": z, "stats": json.dumps({"seconds": 0.1, "empty": True})}
+    n = max(s + len(x) for s, x in pieces)
+    mono = np.zeros(n)
+    for s, x in pieces:
+        mono[s:s + len(x)] += x
+    crush = float(sx.get("crush", 0))
+    if crush > 0:
+        q = 2 ** (16 - 12 * crush)
+        hold = int(1 + 7 * crush)
+        mono = np.round(mono * q) / q
+        mono = np.repeat(mono[::hold], hold)[:n]
+    verb = float(sx.get("reverb", 0))
+    if verb > 0:
+        sfxkit.seed(int(song.get("seed", 1)))
+        mono = sfxkit.reverb(mono, 0.4 + 1.6 * verb, 0.15 + 0.5 * verb)
+    width = float(sx.get("width", 0.3))
+    d = int(0.012 * SR * width)
+    L = mono
+    R = np.concatenate([np.zeros(d), mono])[: len(mono)] if d else mono.copy()
+    st = np.stack([L, R], 1)
+    st = sfxkit.finish(st, 0.89)
+    L, R = st[:, 0], st[:, 1]
+    return {"L": L.astype(np.float32), "R": R.astype(np.float32),
+            "stats": json.dumps({"seconds": round(len(L) / SR, 3), "samples": len(L)})}
+
+
+# ------------------------------------------------------------------ export
+
+def _wav_bytes(L, R, bits=16):
+    from scipy.io import wavfile
+    b = io.BytesIO()
+    y = np.stack([L, R], 1)
+    if bits == "float":
+        wavfile.write(b, SR, y.astype(np.float32))
+    else:
+        wavfile.write(b, SR, (np.clip(y, -1, 1) * 32767).astype(np.int16))
+    return b.getvalue()
+
+
+def _slug(s):
+    import re
+    return re.sub(r"[^a-z0-9]+", "_", (s or "").lower()).strip("_") or "track"
+
+
+def _long_version(song, passes=3):
+    """Three takes of the loop (fresh random details each pass) joined into one long seamless loop."""
+    import longform
+    captured = []
+    for p in range(passes):
+        T, kw, _ = build(song, "loop", seed_offset=1009 * p)
+        if not T.buses:
+            return None
+        captured.append((T, kw))
+    Lt, kw, _ = longform.merge(captured)
+    return Lt, kw
+
+
+def _album(L, R, song, fade_bars=8):
+    """Album cut: the long render plus a faded tail, mastered louder, not a loop."""
+    bpm = float(song["bpm"])
+    nb = min(int(fade_bars * 240 / bpm * SR), len(L))
+    env = np.linspace(1, 0, nb) ** 1.5
+    a = np.concatenate([L, L[:nb] * env])
+    b = np.concatenate([R, R[:nb] * env])
+    pad = np.zeros(3 * SR)
+    a2, b2 = _deliver(np.concatenate([a, pad]), np.concatenate([b, pad]), song, "album", -14.0)
+    a2, b2 = a2[:len(a)], b2[:len(b)]
+    k = int(0.05 * SR)
+    a2[-k:] *= np.linspace(1, 0, k)
+    b2[-k:] *= np.linspace(1, 0, k)
+    return a2, b2
+
+
+def export(song_json, options_json):
+    """options: {"loop", "song", "long", "album", "layers", "stems", "midi", "godot", "cues", "sfx",
+    "bits": 16|"float"} -> zip bytes."""
+    import studio
+    song = _loads(song_json)
+    opt = _loads(options_json)
+    bits = opt.get("bits", 16)
+    name = _slug(song.get("name", "track"))
+    zb = io.BytesIO()
+    z = zipfile.ZipFile(zb, "w", zipfile.ZIP_DEFLATED)
+    z.writestr(f"{name}/project.ops.json", json.dumps({k: v for k, v in song.items() if k != "view_patterns"},
+                                                       indent=1))
+    manifest = {"engine": "Odd Pixel Sound Engine v6", "project": song.get("name", ""), "format": "wav",
+                "intensity_levels": INTENSITY, "tracks": {}, "cues": {}, "sfx": {}}
+    report = {}
+    song.pop("view_patterns", None)
+    modes = [m for m in ("loop", "song") if opt.get(m)]
+    if opt.get("long") and "loop" not in modes:
+        modes.insert(0, "loop")
+    cue_files = {}
+    if opt.get("cues") or opt.get("godot"):
+        for c in song.get("cues", []):
+            r = render_cue(song, c["id"])
+            f = f"{name}__cue_{_slug(c.get('name', c['id']))}.wav"
+            z.writestr(f"{name}/cues/{f}", _wav_bytes(r["L"], r["R"], bits))
+            q = c.get("quantize", "beat")
+            cue_files[_slug(c.get("name", c["id"]))] = {
+                "file": f, "quantize": q, "content_bars": float(c.get("bars", 1)),
+                "lead_in_seconds": round(float(c.get("bars", 1)) * 240 / float(song["bpm"]), 4) if q == "none" else 0.0}
+    for mode in modes:
+        if mode == "song" and not (song.get("song") or {}).get("sections"):
+            continue
+        tag = name if mode == "loop" else f"{name}_song"
+        T, kw, bus_of = build(song, mode)
+        if not T.buses:
+            continue
+        L, R = _render_T(T, kw)
+        scale = core.LAST_SCALE
+        mL, mR = _deliver(L, R, song)
+        if (mode == "loop" and opt.get("loop")) or mode == "song":
+            z.writestr(f"{name}/{tag}.wav", _wav_bytes(mL, mR, bits))
+            report[tag] = _stats(mL, mR, T.bpm)
+        gain = 1.0
+        if np.abs(L).max() > 0:
+            gain = float(np.sqrt((mL ** 2).mean() + 1e-20) / np.sqrt((L ** 2).mean() + 1e-20))
+        layer_files = {}
+        if opt.get("layers") or opt.get("godot"):
+            groups = {}
+            for bus, p in bus_of.items():
+                groups.setdefault(p.get("layer") or "harmony", set()).add(bus)
+            if "p_transitions" in T.buses:
+                groups.setdefault("fx", set()).add("p_transitions")
+            for layer in LAYERS:
+                if layer in groups:
+                    a, b = _render_T(T, kw, solo=groups[layer], stem_scale=scale)
+                    f = f"{tag}__layer_{layer}.wav"
+                    z.writestr(f"{name}/layers/{f}", _wav_bytes(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), bits))
+                    layer_files[layer] = f
+        if opt.get("stems"):
+            for bus, p in bus_of.items():
+                a, b = _render_T(T, kw, solo={bus}, stem_scale=scale)
+                z.writestr(f"{name}/stems/{tag}__{_slug(p.get('name', bus))}.wav",
+                           _wav_bytes(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), bits))
+        if opt.get("midi"):
+            old = core.NOTE_LOG
+            core.NOTE_LOG = log = []
+            try:
+                with studio._TagNoteFuncs():
+                    build(song, mode, use_cache=False)
+            finally:
+                core.NOTE_LOG = old
+            names = {bus: p.get("name", bus) for bus, p in bus_of.items()}
+            log = [(names.get(b, b), s, l, m, v) for b, s, l, m, v in log]
+            import os, tempfile
+            fd, tmp = tempfile.mkstemp(suffix=".mid")
+            os.close(fd)
+            try:
+                studio.write_midi(tmp, log, T.bpm)
+                with open(tmp, "rb") as fh:
+                    z.writestr(f"{name}/{tag}.mid", fh.read())
+            finally:
+                os.remove(tmp)
+        lvl = {}
+        for level, names_ in sorted(INTENSITY.items()):
+            for n_ in names_:
+                lvl.setdefault(n_, level)
+        if (mode == "loop" and opt.get("loop")) or mode == "song":
+            manifest["tracks"][tag] = {
+                "bpm": T.bpm, "bars": T.bars, "beat_seconds": 60 / T.bpm, "bar_seconds": 240 / T.bpm,
+                "loop_seconds": T.n / SR, "samples": T.n, "key": [song["key"]["root"], song["key"]["mode"]],
+                "sections": [[s, b] for s, b in getattr(T, "sections", [])], "full": f"{tag}/{tag}.wav",
+                "layers": {k: f"{tag}/{v}" for k, v in layer_files.items()},
+                "layer_levels": {k: v for k, v in lvl.items() if k in layer_files},
+                "cues": {k: dict(v, file=f"cues/{v['file']}") for k, v in cue_files.items()}}
+        if mode == "loop" and (opt.get("long") or opt.get("album")):
+            lv = _long_version(song)
+            if lv:
+                Lt, kwl = lv
+                a, b = _render_T(Lt, kwl)
+                if opt.get("long"):
+                    la, lb = _deliver(a, b, song)
+                    z.writestr(f"{name}/{name}_long.wav", _wav_bytes(la, lb, bits))
+                    report[f"{name}_long"] = _stats(la, lb, T.bpm)
+                if opt.get("album") and not (song.get("song") or {}).get("sections"):
+                    aa, ab = _album(a, b, song)
+                    z.writestr(f"{name}/{name}_album.wav", _wav_bytes(aa, ab, bits))
+                    report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
+        if mode == "song" and opt.get("album"):
+            aa, ab = _album(L, R, song)
+            z.writestr(f"{name}/{name}_album.wav", _wav_bytes(aa, ab, bits))
+            report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
+    if opt.get("album") and not opt.get("song") and (song.get("song") or {}).get("sections"):
+        T, kw, _ = build(song, "song")
+        if T.buses:
+            a, b = _render_T(T, kw)
+            aa, ab = _album(a, b, song)
+            z.writestr(f"{name}/{name}_album.wav", _wav_bytes(aa, ab, bits))
+            report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
+    if opt.get("sfx"):
+        for sx in song.get("sfx", []):
+            r = render_sfx(song, sx["id"])
+            f = f"sfx_{_slug(sx.get('name', sx['id']))}.wav"
+            z.writestr(f"{name}/sfx/{f}", _wav_bytes(r["L"], r["R"], bits))
+            manifest["sfx"][_slug(sx.get("name", sx["id"]))] = f"sfx/{f}"
+    manifest["cues"] = {k: dict(v, file=f"cues/{v['file']}") for k, v in cue_files.items()}
+    if opt.get("godot"):
+        for tag, t in manifest["tracks"].items():
+            z.writestr(f"{name}/godot/music/{tag}/{tag}.wav", z.read(f"{name}/{tag}.wav"))
+            for layer, f in t["layers"].items():
+                z.writestr(f"{name}/godot/music/{f}", z.read(f"{name}/layers/{f.split('/')[-1]}"))
+        for k, v in cue_files.items():
+            z.writestr(f"{name}/godot/music/cues/{v['file']}", z.read(f"{name}/cues/{v['file']}"))
+        for k, f in manifest["sfx"].items():
+            z.writestr(f"{name}/godot/music/{f}", z.read(f"{name}/{f}"))
+        z.writestr(f"{name}/godot/music/oddpixel_music.json", json.dumps(manifest, indent=2))
+        import os, sys
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in ("/engine/OddPixelMusic.gd", os.path.join(here, "OddPixelMusic.gd"),
+                     os.path.join(getattr(sys, "_MEIPASS", here), "engine", "OddPixelMusic.gd")):
+            if os.path.isfile(cand):
+                with open(cand) as fh:
+                    z.writestr(f"{name}/godot/music/OddPixelMusic.gd", fh.read())
+                break
+    z.writestr(f"{name}/report.json", json.dumps(report, indent=2))
+    z.close()
+    return zb.getvalue()
