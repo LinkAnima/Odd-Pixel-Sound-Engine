@@ -35,7 +35,7 @@
     }).join("");
     $("#o-bits").value = o.bits === "float" ? "float" : "16";
     $("#o-master").value = A.song.mix.master || "game"; $("#o-lufs").value = String(A.song.mix.lufs ?? -16);
-    if ($("#o-fmt")) $("#o-fmt").value = o.fmt || (A.DESK && A.DESK.ffmpeg ? "ogg" : "wav");
+    if ($("#o-fmt")) { const have = [...$("#o-fmt").options].map((x) => x.value); $("#o-fmt").value = have.includes(o.fmt) ? o.fmt : have.includes("ogg") ? "ogg" : "wav"; fmtNote(); }
     preflight();
   };
   function preflight() {
@@ -58,6 +58,15 @@
   A.on("rendered", () => { if (A.ui.view === "export") preflight(); });
   A.on("changed", () => { if (readyZip) { readyZip = null; const b = $("#exportBtn"); if (b) b.textContent = A.DESK ? "Export to project folder" : "Export .zip"; } });
 
+  // desktop app formats: label, and what the choice means for the Godot pack (Godot imports WAV, OGG and MP3, not FLAC;
+  // MP3's encoder padding leaves a gap at the loop point, so the pack stays WAV for FLAC and MP3)
+  const FORMATS = {
+    wav: ["WAV", "Lossless and uncompressed: the largest files."],
+    flac: ["FLAC", "Lossless: the same sound as WAV in about half the space. 32-bit float exports become 24-bit. The Godot pack stays WAV, because Godot can't import FLAC."],
+    ogg: ["OGG Vorbis", "For games: small files that loop seamlessly in Godot. The Godot pack uses OGG too."],
+    mp3: ["MP3", "For sharing: 320 kbps, plays everywhere. MP3 adds a tiny gap at the loop point, so the Godot pack stays WAV: use OGG for game loops."],
+  };
+  function fmtNote() { const n = $("#fmtNote"), f = $("#o-fmt"); if (n && f && FORMATS[f.value]) n.textContent = FORMATS[f.value][1]; }
   const collect = () => { const o = {}; A.$$("#exOpts [data-o]").forEach((c) => { o[c.dataset.o] = c.checked && !c.disabled; }); o.bits = $("#o-bits").value === "float" ? "float" : 16; return o; };
   async function doExport() {
     const b = $("#exportBtn");
@@ -84,8 +93,10 @@
     if (A.DESK) {
       $("#exportBtn").textContent = "Export to project folder"; $("#exLegend").textContent = "What to export"; $("#saveProj").textContent = "Show project folder";
       $("#exNote").textContent = "Files go into the project's exports folder, one dated folder per export.";
+      const have = A.DESK.formats || (A.DESK.ffmpeg ? ["wav", "ogg"] : ["wav"]);
       const fmt = document.createElement("label"); fmt.className = "lab col";
-      fmt.innerHTML = 'Audio format<select id="o-fmt"><option value="wav">WAV</option>' + (A.DESK.ffmpeg ? '<option value="ogg">OGG Vorbis (games)</option>' : '<option value="ogg" disabled>OGG (needs ffmpeg)</option>') + "</select>";
+      fmt.innerHTML = 'Audio format<select id="o-fmt">' + Object.keys(FORMATS).filter((f) => have.includes(f)).map((f) => '<option value="' + f + '">' + FORMATS[f][0] + "</option>").join("") +
+        '</select><small id="fmtNote" style="display:block;margin-top:6px;color:var(--muted);font:400 13px/1.45 \'Space Grotesk\',system-ui,sans-serif;text-transform:none;letter-spacing:0;max-width:36ch"></small>';
       $("#exFormats").prepend(fmt);
       const rv = document.createElement("button"); rv.className = "btn"; rv.id = "revealBtn"; rv.textContent = "Show export in folder"; rv.style.display = "none";
       rv.addEventListener("click", () => A.api("api/reveal", { path: lastPath }).catch((e) => A.toast(e.message))); $("#saveProj").after(rv);
@@ -93,7 +104,7 @@
     const root = $("#v-export");
     root.addEventListener("change", (e) => {
       const t = e.target;
-      if (t.dataset.o || t.id === "o-bits" || t.id === "o-fmt") { heavyNote(); const o = Object.assign(opts(), collect()); if ($("#o-fmt")) o.fmt = $("#o-fmt").value; A.store.set("ops.exportOpts", o); readyZip = null; if (!A.DESK) $("#exportBtn").textContent = "Export .zip"; return; }
+      if (t.dataset.o || t.id === "o-bits" || t.id === "o-fmt") { heavyNote(); const o = Object.assign(opts(), collect()); if ($("#o-fmt")) { o.fmt = $("#o-fmt").value; fmtNote(); } A.store.set("ops.exportOpts", o); readyZip = null; if (!A.DESK) $("#exportBtn").textContent = "Export .zip"; return; }
       if (t.id === "o-master") { A.edit(() => { A.song.mix.master = t.value; }); return; }
       if (t.id === "o-lufs") { A.edit(() => { A.song.mix.lufs = +t.value; }); return; }
     });

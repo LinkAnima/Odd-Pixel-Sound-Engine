@@ -10,7 +10,7 @@ The page talks to this server at /api/... (see the handlers below); the engine i
 /api/engine by desktop/worker_desktop.js, which the server hands out in place of the browser's worker.js.
 """
 import os, sys, io, re, json, time, shutil, struct, socket, zipfile, logging, tempfile, threading, subprocess
-import webbrowser, hashlib, argparse, traceback
+import webbrowser, hashlib, argparse, traceback, unicodedata
 from logging.handlers import RotatingFileHandler
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, unquote
@@ -26,7 +26,7 @@ import scipy.signal, scipy.io.wavfile, scipy.ndimage  # noqa: F401
 threading.stack_size(32 * 1024 * 1024)
 
 APP = "Odd Pixel Sound Engine"
-VERSION = "6.0.0"
+VERSION = "6.1.0"
 FROZEN = getattr(sys, "frozen", False)
 BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WEB = os.path.join(BASE, "web")
@@ -109,16 +109,28 @@ ENGINE_LOCK = threading.Lock()  # the engine's caches aren't thread-safe: one ca
 ENGINE_CMDS = {"catalog", "render", "audition", "suggest", "render_cue", "render_sfx", "export", "clear_cache"}
 
 
-def find_ffmpeg():
-    return shutil.which("ffmpeg")
-
-
-FFMPEG = find_ffmpeg()  # used for OGG when installed (it also writes loop tags); otherwise soundfile does it
 try:
-    import soundfile  # bundled with the app builds
+    import soundfile  # bundled with the app builds: libsndfile, which encodes FLAC, OGG Vorbis and MP3 (LAME)
 except Exception:
     soundfile = None
-OGG_OK = bool(FFMPEG or soundfile)
+
+# Compressed formats all go through the bundled encoder, so every computer makes the same files.
+AUDIO_FORMATS = {
+    "flac": dict(format="FLAC"),  # lossless; 16 or 24 bit, from the export's bit depth
+    "ogg": dict(format="OGG", subtype="VORBIS", compression_level=0.3),  # about Vorbis quality 7
+    "mp3": dict(format="MP3", subtype="MPEG_LAYER_III", bitrate_mode="CONSTANT", compression_level=0.0),  # 320 kbps
+}
+
+
+def available_formats():
+    out = ["wav"]
+    if soundfile is not None:
+        have = soundfile.available_formats()
+        out += [f for f, kw in AUDIO_FORMATS.items() if kw["format"] in have]
+    return out
+
+
+FORMATS_OK = available_formats()
 
 
 def engine_call(cmd, args):
@@ -221,28 +233,36 @@ def history_list(pid):
     return out
 
 
-def encode_ogg(wav, loop):
-    import studio  # from the engine
-    out = os.path.splitext(wav)[0] + ".ogg"
-    if FFMPEG:
-        sr, L, _ = studio.read(wav)
-        meta = ["-metadata", "title=" + os.path.splitext(os.path.basename(wav))[0], "-metadata", "artist=Odd Pixel"]
-        if loop:
-            meta += ["-metadata", "LOOPSTART=0", "-metadata", "LOOPLENGTH=%d" % len(L)]
-        flags = 0x08000000 if sys.platform == "win32" else 0  # no console window flashing up on Windows
-        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", wav] + studio.FORMATS["ogg"] + meta + [out],
-                       check=True, creationflags=flags)
-    else:  # Godot loops OGG streams itself (OddPixelMusic.gd), so the loop tags aren't needed there
-        data, sr = soundfile.read(wav, dtype="float32")
-        soundfile.write(out, data, sr, format="OGG", subtype="VORBIS", compression_level=0.3)
+def encode_audio(wav, fmt, album, bits):
+    """Replace a WAV file with FLAC, OGG or MP3, tagged with title, artist and album."""
+    # whole-number samples straight from a 16/24-bit WAV, so FLAC is a bit-exact copy; float WAVs stay float
+    pcm = soundfile.info(wav).subtype.startswith("PCM")
+    data, sr = soundfile.read(wav, dtype="int32" if pcm else "float32", always_2d=True)
+    kw = dict(AUDIO_FORMATS[fmt])
+    if fmt == "flac":
+        kw["subtype"] = "PCM_16" if bits == 16 else "PCM_24"  # FLAC has no float: "float" exports become 24 bit
+    out = os.path.splitext(wav)[0] + "." + fmt
+    with soundfile.SoundFile(out, "w", sr, data.shape[1], **kw) as f:
+        # MP3 tags here are Latin-1 only, so accents are spelled out plainly there ("Příliš" -> "Prilis")
+        tag = (lambda t: unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode()) if fmt == "mp3" else str
+        f.title = tag(os.path.splitext(os.path.basename(wav))[0])
+        f.artist = "Odd Pixel"
+        if album:
+            f.album = tag(album)
+        f.comment = "Made with Odd Pixel Sound Engine"
+        f.write(data)
     os.remove(wav)
 
 
 def export_to_disk(song, options, fmt):
     pid = song.get("id")
     data = engine_call("export", [json.dumps(song), json.dumps(options)])[1]
-    dest = os.path.join(project_dir(pid), "exports", time.strftime("%Y-%m-%d %H.%M.%S"))
-    os.makedirs(dest, exist_ok=True)
+    stamp = os.path.join(project_dir(pid), "exports", time.strftime("%Y-%m-%d %H.%M.%S"))
+    dest, n = stamp, 1
+    while os.path.exists(dest):  # two exports in the same second each get their own folder
+        n += 1
+        dest = "%s (%d)" % (stamp, n)
+    os.makedirs(dest)
     root = os.path.realpath(dest)
     files = 0
     with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -257,23 +277,28 @@ def export_to_disk(song, options, fmt):
             with open(out, "wb") as fh:
                 fh.write(z.read(info))
             files += 1
-    if fmt == "ogg":
-        if not OGG_OK:
-            raise RuntimeError("OGG export isn't available in this copy of the app")
+    if fmt != "wav":
+        if fmt not in FORMATS_OK:
+            raise RuntimeError(fmt.upper() + " export isn't available in this copy of the app")
         from concurrent.futures import ThreadPoolExecutor
-        jobs = [(os.path.join(dp, n), not ("_album" in n or "__cue_" in n or n.startswith("sfx_")))
-                for dp, _, names in os.walk(dest) for n in names if n.endswith(".wav")]
-        with ThreadPoolExecutor(max(2, min(8, os.cpu_count() or 2))) as pool:  # one ffmpeg per core
-            list(pool.map(lambda j: encode_ogg(*j), jobs))
-        for dirpath, _, names in os.walk(dest):  # point the Godot manifest at the .ogg files
-            for n in names:
-                if n == "oddpixel_music.json":
-                    p = os.path.join(dirpath, n)
-                    with open(p, encoding="utf-8") as fh:
-                        txt = fh.read()
-                    m = json.loads(re.sub(r'\.wav"', '.ogg"', txt))
-                    m["format"] = "ogg"
-                    write_json(p, m)
+        godot = os.path.join(root, "godot") + os.sep
+        # Godot can't import FLAC, and MP3 loops get a gap from the encoder's start padding: the Godot pack stays
+        # WAV unless the format is OGG (which Godot loops seamlessly).
+        jobs = [os.path.join(dp, n) for dp, _, names in os.walk(dest) for n in names
+                if n.endswith(".wav") and (fmt == "ogg" or not os.path.realpath(os.path.join(dp, n)).startswith(godot))]
+        album, bits = song.get("name") or "", options.get("bits", 16)
+        with ThreadPoolExecutor(max(2, min(8, os.cpu_count() or 2))) as pool:
+            list(pool.map(lambda w: encode_audio(w, fmt, album, bits), jobs))
+        if fmt == "ogg":
+            for dirpath, _, names in os.walk(dest):  # point the Godot manifest at the .ogg files
+                for n in names:
+                    if n == "oddpixel_music.json":
+                        p = os.path.join(dirpath, n)
+                        with open(p, encoding="utf-8") as fh:
+                            txt = fh.read()
+                        m = json.loads(re.sub(r'\.wav"', '.ogg"', txt))
+                        m["format"] = "ogg"
+                        write_json(p, m)
     return {"path": dest, "files": files}
 
 
@@ -337,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(urlparse(self.path).path)
         if path == "/api/env":
             return self._send(200, {"desktop": True, "version": VERSION, "data_dir": DATA, "log": LOG_FILE,
-                                    "ffmpeg": OGG_OK, "platform": sys.platform})
+                                    "ffmpeg": "ogg" in FORMATS_OK, "formats": FORMATS_OK, "platform": sys.platform})
         if path == "/api/projects":
             return self._send(200, list_projects())
         if path == "/api/ping":
@@ -453,7 +478,8 @@ def already_running():
 
 
 def say(msg):
-    print(msg, flush=True)
+    if FROZEN:  # from source, the log already prints to the terminal
+        print(msg, flush=True)
     log.info("selftest: %s", msg)
 
 
@@ -467,7 +493,8 @@ def selftest():
     assert head["kind"] == "audio" and head["n"] > 0, head
     say("render ok: %d samples in %d ms, %s LUFS" % (head["n"], head["stats"]["render_ms"], head["stats"]["lufs"]))
     opts = {"loop": True, "midi": True, "godot": True, "bits": 16}
-    for fmt in ("wav", "ogg"):
+    assert FORMATS_OK == ["wav", "flac", "ogg", "mp3"], "encoders missing: " + str(FORMATS_OK)
+    for fmt in FORMATS_OK:
         out = {}  # on a thread, like a real request: catches stack-size crashes in the encoders
         t = threading.Thread(target=lambda: out.update(r=export_to_disk(song, opts, fmt)))
         t.start(); t.join()
@@ -475,6 +502,9 @@ def selftest():
         r = out["r"]
         exts = {os.path.splitext(n)[1] for _, _, ns in os.walk(r["path"]) for n in ns}
         assert ("." + fmt) in exts and ".mid" in exts, exts
+        pack = {os.path.splitext(n)[1] for _, _, ns in os.walk(os.path.join(r["path"], "godot", "music")) for n in ns
+                if n.endswith((".wav", ".ogg", ".mp3", ".flac"))}
+        assert pack == {".ogg" if fmt == "ogg" else ".wav"}, "Godot pack: %s" % pack
         say("export %s ok: %d files" % (fmt, r["files"]))
     shutil.rmtree(project_dir("selftest"), ignore_errors=True)
     say("selftest passed")
