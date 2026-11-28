@@ -1,0 +1,537 @@
+"""Odd Pixel Sound Engine — desktop app.
+
+Runs the Python engine natively (much faster than Pyodide in a browser) behind a small local web server, and opens
+the same web app in its own window. Projects are plain folders in Documents/Odd Pixel Sound Engine/projects.
+
+    python desktop/serve.py              start the app
+    python desktop/serve.py --no-window  start the server only and print its address (for testing)
+
+The page talks to this server at /api/... (see the handlers below); the engine itself is called through
+/api/engine by desktop/worker_desktop.js, which the server hands out in place of the browser's worker.js.
+"""
+import os, sys, io, re, json, time, shutil, struct, socket, zipfile, logging, tempfile, threading, subprocess
+import webbrowser, hashlib, argparse, traceback
+from logging.handlers import RotatingFileHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, unquote
+
+# The engine is loaded from text files at run time, so name everything it imports here: the app builder
+# (PyInstaller) only packs modules it can see being imported.
+import zlib, importlib, mimetypes  # noqa: F401
+import numpy as np
+import scipy.signal, scipy.io.wavfile, scipy.ndimage  # noqa: F401
+
+# Requests run on threads, and the OGG encoder (libsndfile) needs a deep stack: macOS gives threads only 512 KB and
+# some Linux builds little more, which crashes it. Every thread started after this line gets 32 MB.
+threading.stack_size(32 * 1024 * 1024)
+
+APP = "Odd Pixel Sound Engine"
+VERSION = "6.0.0"
+FROZEN = getattr(sys, "frozen", False)
+BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+WEB = os.path.join(BASE, "web")
+SHIM = os.path.join(BASE, "desktop", "worker_desktop.js")
+
+
+# ------------------------------------------------------------------ where things live
+
+def documents_dir():
+    if sys.platform == "win32":  # the real Documents folder, even when it's moved to OneDrive
+        try:
+            import ctypes
+            from ctypes import wintypes
+            buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and buf.value:
+                return buf.value
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Documents")
+
+
+def app_support_dir():
+    if sys.platform == "win32":
+        root = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        return os.path.join(root, "OddPixelSoundEngine")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support", APP)
+    root = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(root, "odd-pixel-sound-engine")
+
+
+DATA = os.environ.get("OPS_DATA_DIR") or os.path.join(documents_dir(), APP)
+SUPPORT = os.environ.get("OPS_SUPPORT_DIR") or app_support_dir()
+PROJECTS = os.path.join(DATA, "projects")
+DELETED = os.path.join(DATA, "deleted")
+LOGS = os.path.join(SUPPORT, "logs")
+LOG_FILE = os.path.join(LOGS, "engine.log")
+for d in (PROJECTS, DELETED, LOGS):
+    os.makedirs(d, exist_ok=True)
+
+log = logging.getLogger("ops")
+log.setLevel(logging.INFO)
+_h = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+_h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+log.addHandler(_h)
+if not FROZEN:
+    log.addHandler(logging.StreamHandler())
+
+
+# ------------------------------------------------------------------ the engine (same files the web app uses)
+
+def load_engine():
+    """Copy web/engine/*.py.txt into a cache folder as .py files and import web.py from there."""
+    src = os.path.join(WEB, "engine")
+    names = sorted(f for f in os.listdir(src) if f.endswith(".txt"))
+    h = hashlib.sha256()
+    for f in names:
+        with open(os.path.join(src, f), "rb") as fh:
+            h.update(f.encode() + fh.read())
+    dest = os.path.join(SUPPORT, "engine-" + h.hexdigest()[:12])
+    if not os.path.isfile(os.path.join(dest, "web.py")):
+        tmp = dest + ".tmp%d" % os.getpid()
+        os.makedirs(tmp, exist_ok=True)
+        for f in names:
+            shutil.copyfile(os.path.join(src, f), os.path.join(tmp, f[:-4]))
+        try:
+            os.replace(tmp, dest)
+        except OSError:  # another copy of the app got there first
+            shutil.rmtree(tmp, ignore_errors=True)
+    for old in os.listdir(SUPPORT):  # tidy up earlier engine versions
+        if old.startswith("engine-") and os.path.join(SUPPORT, old) != dest:
+            shutil.rmtree(os.path.join(SUPPORT, old), ignore_errors=True)
+    sys.path.insert(0, dest)
+    import web
+    return web
+
+
+WEB_ENGINE = None
+ENGINE_LOCK = threading.Lock()  # the engine's caches aren't thread-safe: one call at a time, in order
+ENGINE_CMDS = {"catalog", "render", "audition", "suggest", "render_cue", "render_sfx", "export", "clear_cache"}
+
+
+def find_ffmpeg():
+    return shutil.which("ffmpeg")
+
+
+FFMPEG = find_ffmpeg()  # used for OGG when installed (it also writes loop tags); otherwise soundfile does it
+try:
+    import soundfile  # bundled with the app builds
+except Exception:
+    soundfile = None
+OGG_OK = bool(FFMPEG or soundfile)
+
+
+def engine_call(cmd, args):
+    """Returns (head dict, binary payload)."""
+    if cmd not in ENGINE_CMDS:
+        raise ValueError("unknown command " + str(cmd))
+    with ENGINE_LOCK:
+        t0 = time.perf_counter()
+        res = getattr(WEB_ENGINE, cmd)(*args)
+        ms = round((time.perf_counter() - t0) * 1000)
+    if isinstance(res, dict) and "L" in res:
+        L = np.ascontiguousarray(res["L"], np.float32)
+        R = np.ascontiguousarray(res["R"], np.float32)
+        stats = json.loads(res["stats"])
+        stats["render_ms"] = ms
+        return {"kind": "audio", "n": int(L.size), "stats": stats}, L.tobytes() + R.tobytes()
+    if isinstance(res, (bytes, bytearray)):
+        return {"kind": "bytes"}, bytes(res)
+    return {"kind": "text", "text": "" if res is None else str(res)}, b""
+
+
+# ------------------------------------------------------------------ projects on disk
+
+ID_OK = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def project_dir(pid):
+    if not isinstance(pid, str) or not ID_OK.match(pid):
+        raise ValueError("bad project id")
+    return os.path.join(PROJECTS, pid)
+
+
+def write_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=1)
+    os.replace(tmp, path)  # never leaves a half-written project behind
+
+
+def list_projects():
+    out = []
+    for pid in sorted(os.listdir(PROJECTS)):
+        f = os.path.join(PROJECTS, pid, "project.ops.json")
+        if ID_OK.match(pid) and os.path.isfile(f):
+            try:
+                with open(f, encoding="utf-8") as fh:
+                    out.append(json.load(fh))
+            except Exception as e:
+                log.warning("skipped unreadable project %s: %s", pid, e)
+    return out
+
+
+def save_project(song):
+    write_json(os.path.join(project_dir(song.get("id")), "project.ops.json"), song)
+    return {"ok": True}
+
+
+def delete_project(pid):
+    src = project_dir(pid)
+    if os.path.isdir(src):
+        shutil.move(src, os.path.join(DELETED, pid + "-" + time.strftime("%Y%m%d-%H%M%S")))
+    return {"ok": True}
+
+
+HKEEP = 25
+
+
+def history_save(song):
+    hdir = os.path.join(project_dir(song.get("id")), "history")
+    os.makedirs(hdir, exist_ok=True)
+    files = sorted(f for f in os.listdir(hdir) if f.endswith(".json"))
+    if files:  # skip a snapshot that changes nothing that matters
+        try:
+            with open(os.path.join(hdir, files[-1]), encoding="utf-8") as fh:
+                last = json.load(fh)
+            if last.get("parts") == song.get("parts") and last.get("bpm") == song.get("bpm"):
+                return {"ok": True, "skipped": True}
+        except Exception:
+            pass
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    write_json(os.path.join(hdir, stamp + ".json"), song)
+    files = sorted(f for f in os.listdir(hdir) if f.endswith(".json"))
+    for f in files[:-HKEEP]:
+        os.remove(os.path.join(hdir, f))
+    return {"ok": True}
+
+
+def history_list(pid):
+    hdir = os.path.join(project_dir(pid), "history")
+    if not os.path.isdir(hdir):
+        return []
+    out = []
+    for f in sorted((f for f in os.listdir(hdir) if f.endswith(".json")), reverse=True):
+        try:
+            with open(os.path.join(hdir, f), encoding="utf-8") as fh:
+                out.append({"stamp": f[:-5], "song": json.load(fh)})
+        except Exception:
+            pass
+    return out
+
+
+def encode_ogg(wav, loop):
+    import studio  # from the engine
+    out = os.path.splitext(wav)[0] + ".ogg"
+    if FFMPEG:
+        sr, L, _ = studio.read(wav)
+        meta = ["-metadata", "title=" + os.path.splitext(os.path.basename(wav))[0], "-metadata", "artist=Odd Pixel"]
+        if loop:
+            meta += ["-metadata", "LOOPSTART=0", "-metadata", "LOOPLENGTH=%d" % len(L)]
+        flags = 0x08000000 if sys.platform == "win32" else 0  # no console window flashing up on Windows
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", wav] + studio.FORMATS["ogg"] + meta + [out],
+                       check=True, creationflags=flags)
+    else:  # Godot loops OGG streams itself (OddPixelMusic.gd), so the loop tags aren't needed there
+        data, sr = soundfile.read(wav, dtype="float32")
+        soundfile.write(out, data, sr, format="OGG", subtype="VORBIS", compression_level=0.3)
+    os.remove(wav)
+
+
+def export_to_disk(song, options, fmt):
+    pid = song.get("id")
+    data = engine_call("export", [json.dumps(song), json.dumps(options)])[1]
+    dest = os.path.join(project_dir(pid), "exports", time.strftime("%Y-%m-%d %H.%M.%S"))
+    os.makedirs(dest, exist_ok=True)
+    root = os.path.realpath(dest)
+    files = 0
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            rel = info.filename.split("/", 1)[-1]  # drop the zip's top folder: the dated folder is the export
+            out = os.path.realpath(os.path.join(dest, *rel.split("/")))
+            if not out.startswith(root + os.sep):
+                continue
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(out, "wb") as fh:
+                fh.write(z.read(info))
+            files += 1
+    if fmt == "ogg":
+        if not OGG_OK:
+            raise RuntimeError("OGG export isn't available in this copy of the app")
+        from concurrent.futures import ThreadPoolExecutor
+        jobs = [(os.path.join(dp, n), not ("_album" in n or "__cue_" in n or n.startswith("sfx_")))
+                for dp, _, names in os.walk(dest) for n in names if n.endswith(".wav")]
+        with ThreadPoolExecutor(max(2, min(8, os.cpu_count() or 2))) as pool:  # one ffmpeg per core
+            list(pool.map(lambda j: encode_ogg(*j), jobs))
+        for dirpath, _, names in os.walk(dest):  # point the Godot manifest at the .ogg files
+            for n in names:
+                if n == "oddpixel_music.json":
+                    p = os.path.join(dirpath, n)
+                    with open(p, encoding="utf-8") as fh:
+                        txt = fh.read()
+                    m = json.loads(re.sub(r'\.wav"', '.ogg"', txt))
+                    m["format"] = "ogg"
+                    write_json(p, m)
+    return {"path": dest, "files": files}
+
+
+def reveal(body):
+    if body.get("logs"):
+        target = LOGS
+    elif body.get("id"):
+        target = project_dir(body["id"])
+    else:
+        target = os.path.realpath(str(body.get("path") or ""))
+        if not target.startswith(os.path.realpath(DATA) + os.sep):
+            raise ValueError("that folder isn't one of the app's")
+    if not os.path.exists(target):
+        raise FileNotFoundError("folder not found")
+    if sys.platform == "win32":
+        os.startfile(target)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", target])
+    else:
+        subprocess.Popen(["xdg-open", target])
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ web server
+
+LAST_PING = time.time()
+PORT = 0
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "OddPixel/" + VERSION
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # quiet: errors are logged by hand
+        pass
+
+    def _allowed(self):
+        # only this app's own page: blocks other websites (and DNS-rebinding tricks) from reaching the API
+        host = self.headers.get("Host", "")
+        if host not in ("127.0.0.1:%d" % PORT, "localhost:%d" % PORT):
+            return False
+        origin = self.headers.get("Origin")
+        return origin in (None, "null", "http://127.0.0.1:%d" % PORT, "http://localhost:%d" % PORT)
+
+    def _send(self, code, body, ctype="application/json", extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        global LAST_PING
+        if not self._allowed():
+            return self._send(403, {"error": "forbidden"})
+        path = unquote(urlparse(self.path).path)
+        if path == "/api/env":
+            return self._send(200, {"desktop": True, "version": VERSION, "data_dir": DATA, "log": LOG_FILE,
+                                    "ffmpeg": OGG_OK, "platform": sys.platform})
+        if path == "/api/projects":
+            return self._send(200, list_projects())
+        if path == "/api/ping":
+            LAST_PING = time.time()
+            return self._send(200, {"ok": True})
+        if path in ("", "/"):
+            path = "/index.html"
+        if path == "/worker.js":
+            file = SHIM  # the native engine instead of Pyodide
+        else:
+            file = os.path.realpath(os.path.join(WEB, *path.lstrip("/").split("/")))
+            if not file.startswith(os.path.realpath(WEB) + os.sep) or "/pyodide/" in path:
+                return self._send(404, {"error": "not found"})
+        if not os.path.isfile(file):
+            return self._send(404, {"error": "not found"})
+        with open(file, "rb") as fh:
+            data = fh.read()
+        ctype = mimetypes.guess_type(file)[0] or "application/octet-stream"
+        if file.endswith(".js"):
+            ctype = "text/javascript"
+        if ctype.startswith("text/") or ctype == "application/json":
+            ctype += "; charset=utf-8"
+        self._send(200, data, ctype)
+
+    def do_POST(self):
+        global LAST_PING
+        if not self._allowed():
+            return self._send(403, {"error": "forbidden"})
+        path = urlparse(self.path).path
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b"{}"
+            body = json.loads(raw or b"{}")
+            LAST_PING = time.time()
+            if path == "/api/engine":
+                head, payload = engine_call(body.get("cmd"), body.get("args") or [])
+                hj = json.dumps(head).encode()
+                return self._send(200, struct.pack("<I", len(hj)) + hj + payload, "application/octet-stream")
+            if path == "/api/ping":
+                return self._send(200, {"ok": True})
+            if path == "/api/project/save":
+                return self._send(200, save_project(body["song"]))
+            if path == "/api/project/delete":
+                return self._send(200, delete_project(body["id"]))
+            if path == "/api/history/save":
+                return self._send(200, history_save(body["song"]))
+            if path == "/api/history/list":
+                return self._send(200, history_list(body["id"]))
+            if path == "/api/export_to_disk":
+                return self._send(200, export_to_disk(body["song"], body.get("options") or {}, body.get("fmt") or "wav"))
+            if path == "/api/reveal":
+                return self._send(200, reveal(body))
+            if path == "/api/log":
+                log.info("page: %s", str(body.get("message"))[:2000])
+                return self._send(200, {"ok": True})
+            return self._send(404, {"error": "unknown call " + path})
+        except Exception as e:
+            log.error("%s failed: %s\n%s", path, e, traceback.format_exc())
+            msg = str(e).strip().splitlines()[-1] if str(e).strip() else type(e).__name__
+            return self._send(500, {"error": msg[:600]})
+
+
+# ------------------------------------------------------------------ the app window
+
+def find_app_browser():
+    """A Chromium browser that can open the app as its own window (Edge comes with every Windows PC)."""
+    if sys.platform == "win32":
+        cands = []
+        for root in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+            if root:
+                cands += [os.path.join(root, "Microsoft", "Edge", "Application", "msedge.exe"),
+                          os.path.join(root, "Google", "Chrome", "Application", "chrome.exe"),
+                          os.path.join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")]
+    elif sys.platform == "darwin":
+        cands = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                 "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                 "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                 "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"]
+        cands += [os.path.expanduser("~") + c for c in cands]
+    else:
+        cands = [shutil.which(n) for n in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+                                           "microsoft-edge", "microsoft-edge-stable", "brave-browser")]
+    return next((c for c in cands if c and os.path.isfile(c)), None)
+
+
+def open_window(url):
+    """Returns the window's process when it has its own, so the app can quit when it closes; else None."""
+    exe = find_app_browser()
+    if exe:
+        profile = os.path.join(SUPPORT, "window")  # its own profile: its own window, and settings that stay
+        args = [exe, "--app=" + url, "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check",
+                "--window-size=1440,900", "--autoplay-policy=no-user-gesture-required"]
+        try:
+            return subprocess.Popen(args)
+        except Exception as e:
+            log.warning("couldn't start %s: %s", exe, e)
+    webbrowser.open(url)  # no Chromium browser: a tab in the default browser instead
+    return None
+
+
+def already_running():
+    """If the app is already open, bring up another window on it instead of starting a second engine."""
+    try:
+        with open(os.path.join(SUPPORT, "port"), encoding="utf-8") as fh:
+            port = int(fh.read().strip())
+        with socket.create_connection(("127.0.0.1", port), timeout=1) as s:
+            s.sendall(b"GET /api/env HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n\r\n" % port)
+            if b'"desktop": true' in s.recv(4096):
+                return port
+    except Exception:
+        pass
+    return None
+
+
+def say(msg):
+    print(msg, flush=True)
+    log.info("selftest: %s", msg)
+
+
+def selftest():
+    """Used by the GitHub build: proves the packed app can load, render and export (WAV, OGG, MIDI)."""
+    global WEB_ENGINE
+    WEB_ENGINE = load_engine()
+    with open(os.path.join(WEB, "examples.json"), encoding="utf-8") as fh:
+        song = dict(json.load(fh)[0], id="selftest")
+    head, _ = engine_call("render", [json.dumps(song), "loop"])
+    assert head["kind"] == "audio" and head["n"] > 0, head
+    say("render ok: %d samples in %d ms, %s LUFS" % (head["n"], head["stats"]["render_ms"], head["stats"]["lufs"]))
+    opts = {"loop": True, "midi": True, "godot": True, "bits": 16}
+    for fmt in ("wav", "ogg"):
+        out = {}  # on a thread, like a real request: catches stack-size crashes in the encoders
+        t = threading.Thread(target=lambda: out.update(r=export_to_disk(song, opts, fmt)))
+        t.start(); t.join()
+        assert "r" in out, "export %s failed (see the log)" % fmt
+        r = out["r"]
+        exts = {os.path.splitext(n)[1] for _, _, ns in os.walk(r["path"]) for n in ns}
+        assert ("." + fmt) in exts and ".mid" in exts, exts
+        say("export %s ok: %d files" % (fmt, r["files"]))
+    shutil.rmtree(project_dir("selftest"), ignore_errors=True)
+    say("selftest passed")
+
+
+def main():
+    global WEB_ENGINE, PORT
+    ap = argparse.ArgumentParser(description=APP)
+    ap.add_argument("--no-window", action="store_true", help="don't open a window (testing)")
+    ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--selftest", action="store_true", help="render and export an example, then quit")
+    a = ap.parse_args()
+    if a.selftest:
+        return selftest()
+    if not a.no_window:
+        port = already_running()
+        if port:
+            open_window("http://127.0.0.1:%d/" % port)
+            return
+    log.info("%s %s starting (data: %s)", APP, VERSION, DATA)
+    WEB_ENGINE = load_engine()
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    srv.daemon_threads = True
+    PORT = srv.server_address[1]
+    with open(os.path.join(SUPPORT, "port"), "w", encoding="utf-8") as fh:
+        fh.write(str(PORT))
+    url = "http://127.0.0.1:%d/" % PORT
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("serving %s", url)
+    if a.no_window:
+        print(url, flush=True)
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            return
+    proc = open_window(url)
+    started = time.time()
+    while True:  # quit when the window closes, or when no page has been heard from for a while
+        time.sleep(2)
+        if proc is not None and proc.poll() is not None:
+            # a browser that was already running may hand the window over and exit at once: then fall back to pings
+            if time.time() - started < 10:
+                proc = None
+            else:
+                break
+        if time.time() - LAST_PING > (45 if proc is None else 600) and time.time() - started > 60:
+            break
+    log.info("window closed, stopping")
+    srv.shutdown()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        log.error("crashed:\n%s", traceback.format_exc())
+        if "--selftest" in sys.argv:  # exit quietly with an error code (a windowed build would show a dialog)
+            sys.exit(1)
+        raise
