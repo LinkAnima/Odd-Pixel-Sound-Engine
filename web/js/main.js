@@ -34,8 +34,11 @@
     // while playing: what is playing; when stopped: what Space would play here
     const kind = on ? (p === "song" ? "song" : p === "loop" ? "loop" : p.startsWith("cue:") ? "cue" : "sound") : (A.ui.view === "song" ? "song" : A.ui.view === "sfx" ? "sound" : A.cue() && A.ui.view === "studio" ? "cue" : "loop");
     $("#playWhat").textContent = kind;
-    const m = A.midiIn; $("#midiBtn").textContent = !m.on ? "MIDI" : m.rec ? "● REC" : "MIDI ON"; $("#midiBtn").classList.toggle("on", m.on); $("#midiBtn").setAttribute("aria-pressed", String(m.on));
-    $("#midiBtn").title = !m.on ? "Use a MIDI keyboard" : m.rec ? "Recording into the selected part while the loop plays. Click to stop recording." : "Click to record into the selected part while the loop plays";
+    // MIDI turns the keyboard on and off; REC (shown while MIDI is on) records into the selected part
+    const m = A.midiIn; $("#midiBtn").textContent = m.on ? "MIDI ON" : "MIDI"; $("#midiBtn").classList.toggle("on", m.on); $("#midiBtn").setAttribute("aria-pressed", String(m.on));
+    $("#midiBtn").title = m.on ? "MIDI keyboard on: click to turn it off" : "Use a MIDI keyboard";
+    const rb = $("#recBtn"); rb.hidden = !m.on; rb.textContent = m.rec ? "● REC" : "REC"; rb.classList.toggle("rec", m.rec); rb.setAttribute("aria-pressed", String(m.rec));
+    rb.title = m.rec ? "Recording into the selected part while the loop plays. Click to stop recording." : "Record from the MIDI keyboard into the selected part";
   }
   function fillRoots() { $("#keyRoot").innerHTML = A.NOTE.map((n, i) => "<option value=" + i + ">" + n + "</option>").join(""); }
 
@@ -61,8 +64,11 @@
     $("#helpMenu").addEventListener("click", (e) => { const b = e.target.closest("[data-help]"); if (!b) return; $("#helpPop").classList.remove("on");
       ({ keys: A.showShortcuts, history: A.showHistory, diag: A.showDiagnostics, guide: () => { const o = A.store.get("ops.onboard", {}); delete o.dismissed; delete o.collapsed; A.store.set("ops.onboard", o); A.renderGuide(); } })[b.dataset.help](); });
     $("#midiBtn").addEventListener("click", async () => {
-      if (!A.midiIn.on) { await A.enableMidi(); }
-      else { A.midiIn.rec = !A.midiIn.rec; A.midiIn.held = {};
+      if (!A.midiIn.on) await A.enableMidi(); else { A.disableMidi(); A.toast("MIDI keyboard off."); }
+      renderHeader();
+    });
+    $("#recBtn").addEventListener("click", async () => {
+      if (A.midiIn.on) { A.midiIn.rec = !A.midiIn.rec; A.midiIn.held = {};
         if (A.midiIn.rec) { const p = A.part(); A.toast(p && (p.kind === "notes" || p.kind === "line") ? "Recording into “" + p.name + "” while the loop plays" + (A.au.playing === "loop" ? "" : ", after a one-bar count-in") + ". Each take adds notes; undo removes them." : "Select an instrument or bass-line part to record into.", 5000);
           if (A.au.playing !== "loop") { if (A.ui.view === "studio" && !A.cue()) { A.stop(); A.countIn(); } else A.playContext(); } } }
       renderHeader();

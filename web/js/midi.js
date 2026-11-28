@@ -77,12 +77,16 @@
     if (!A.midiSupported()) { A.toast("This browser can't use MIDI keyboards. Chrome and Edge can; Safari can't."); return false; }
     try {
       const acc = await navigator.requestMIDIAccess();
-      const hook = () => acc.inputs.forEach((inp) => { inp.onmidimessage = onMsg; });
-      hook(); acc.onstatechange = hook; A.midiIn.on = true;
+      const hook = () => acc.inputs.forEach((inp) => { inp.onmidimessage = A.midiIn.on ? onMsg : null; });
+      A.midiIn.on = true; A.midiIn.acc = acc; hook(); acc.onstatechange = hook;
       const n = Array.from(acc.inputs.values()).length;
       A.toast(n ? "MIDI keyboard connected (" + n + " input" + (n > 1 ? "s" : "") + ")." : "MIDI is on. Plug in a keyboard to play.");
       return true;
     } catch (e) { A.toast("MIDI access was refused or isn't allowed in this view."); return false; }
+  };
+  A.disableMidi = () => {
+    const m = A.midiIn; m.on = false; m.rec = false; m.held = {};
+    if (m.acc) { m.acc.onstatechange = null; m.acc.inputs.forEach((inp) => { inp.onmidimessage = null; }); }
   };
   function onMsg(e) {
     const [st, note, vel] = e.data; const type = st & 0xf0;

@@ -36,11 +36,12 @@
   A.toggleClick = (v) => { on = v === undefined ? !on : v; A.store.set("ops.click", on); last = -1; clicks(); run(); render(); };
   // count in one bar, then start the loop exactly on the next downbeat (used when recording from stop)
   A.countIn = async () => {
-    const c = A.ctx(); await c.resume(); clicks(); const step = 15 / (+A.song.bpm || 120), t = c.currentTime + 0.1, bar = A.spb() * step;
+    const gen = A.playGen, c = A.ctx(); await c.resume(); clicks(); const step = 15 / (+A.song.bpm || 120), t = c.currentTime + 0.1, bar = A.spb() * step;
     A.beatsAt().forEach((g, i) => tick(t + g * step, i === 0));
     countUntil = t + bar - 0.01; last = t + A.beatsAt().slice(-1)[0] * step;
     if (!A.au.loopBuf) { A.status("Rendering", true); if (!A.renderBusy()) A.renderNow(); await A.whenRendered(); }
-    if (A.au.loopBuf) A.play("loop", A.au.loopBuf, true, { when: t + bar });
+    if (gen !== A.playGen) return; // stopped (or something else started) during the count-in
+    if (A.au.loopBuf) A.play("loop", A.au.loopBuf, true, { when: Math.max(t + bar, c.currentTime + 0.03) });
   };
 
   A.bindMetronome = () => {

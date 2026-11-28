@@ -74,6 +74,7 @@ header.top{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px;padding:
 .eqthumb.sm{padding:4px;gap:6px}.eqthumb.sm canvas{width:70px;height:26px}.eqthumb.sm span{font:11px "JetBrains Mono",monospace;color:var(--muted)}
 @media(max-width:600px){.eqpanel{top:8px}.eqrow{grid-template-columns:18px 18px 1fr 1fr 28px}.eqrow label:nth-of-type(n+2){grid-column:span 2}#eqCanvas{height:200px}}
 .mt-ref{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:10px}.mt-ref .ab{margin-left:0}.mt-ref #refRemove{margin-left:auto}.refname{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+#recBtn.rec{color:var(--signal);border-color:var(--signal)}
 .mt-seg{display:flex;gap:4px;margin-left:8px}.sfxview{position:absolute;top:6px;right:6px}.sfxview .chip{min-height:26px;padding:3px 6px;font-size:10px;background:var(--surface)}.mt-seg .chip.on{background:var(--ink);color:var(--ground)}
 .mt-scope{display:flex;flex-direction:column;gap:4px;width:130px;flex:none}
 .mt-scope canvas{width:130px;flex:1;min-height:0}
@@ -312,6 +313,7 @@ body.guided{padding-bottom:84px}
     <button class="btn ghost icon" id="histBtn" aria-label="Version history" title="Version history"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 5 V9 L12 11" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
     <button class="chip" id="clickBtn" aria-pressed="false" title="Metronome: a click on every beat while music plays (K)">CLICK</button>
     <button class="chip" id="midiBtn" aria-pressed="false">MIDI</button>
+    <button class="chip" id="recBtn" aria-pressed="false" hidden>REC</button>
     <button class="chip" id="metersBtn" aria-pressed="false" title="Spectrum, peak and loudness meters">METERS</button>
   </div>
   <div class="progress" id="progress" aria-hidden="true"><i></i></div>

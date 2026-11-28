@@ -7,9 +7,25 @@
   A.ctx = () => { if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 }); return actx; };
   A.toBuffer = (r) => { const c = A.ctx(); const b = c.createBuffer(2, r.L.length, 44100); b.copyToChannel(r.L, 0); b.copyToChannel(r.R, 1); return b; };
 
+  // Every source that is playing or scheduled is tracked, so Stop silences all of them: a loop swap leaves the old
+  // render playing until the loop's end, and a count-in schedules the loop ahead of time.
+  const live = new Set();
+  let pending = null; // a fresh loop render waiting for the loop's end: { s, buf, when, timer }
+  A.playGen = 0;      // goes up on every play / stop: lets delayed starts (count-in) see they were cancelled
   function start(buf, when, offset, loop) {
     const c = A.ctx(); const s = c.createBufferSource(); s.buffer = buf; s.loop = loop; s.connect(A.appOut());
-    s.start(when, (offset || 0) % buf.duration); return s;
+    s.start(when, (offset || 0) % buf.duration); live.add(s);
+    s.addEventListener("ended", () => { live.delete(s); try { s.disconnect(); } catch (e) {} });
+    return s;
+  }
+  function killAll() {
+    if (pending) { clearTimeout(pending.timer); pending = null; }
+    for (const s of live) { try { s.onended = null; s.stop(); s.disconnect(); } catch (e) {} }
+    live.clear(); src = null;
+  }
+  function promote() { // the swap's moment has come: the fresh render is now the one playing
+    if (!pending) return; clearTimeout(pending.timer);
+    src = pending.s; t0 = pending.when; off = 0; A.au.buf = pending.buf; pending = null;
   }
   let gain = null;
   A.master = () => { if (!gain) { gain = A.ctx().createGain(); gain.connect(A.ctx().destination); } return gain; };
@@ -23,18 +39,19 @@
   A.play = (which, buf, loop = true, opts = {}) => {
     buf = buf || (which === "song" ? A.au.songBuf : A.au.loopBuf);
     if (!buf) return false;
-    const c = A.ctx(); c.resume(); A.stop(true);
+    const c = A.ctx(); c.resume(); A.stop(true); const gen = ++A.playGen;
     region = loop && opts.region ? [Math.max(0, opts.region[0]), Math.min(buf.duration, opts.region[1])] : null;
     off = Math.max(0, Math.min(buf.duration - 0.01, opts.at != null ? opts.at : region ? region[0] : 0));
     t0 = opts.when && opts.when > c.currentTime ? opts.when : c.currentTime + 0.03; src = start(buf, t0, off, loop);
     if (region) { src.loopStart = region[0]; src.loopEnd = region[1]; }
     A.au.buf = buf; A.au.playing = which; A.au.loopPlay = loop; A.au.region = region;
-    if (!loop) src.onended = () => { if (A.au.buf === buf && A.au.playing === which) { A.au.playing = null; A.emit("playstate"); } };
+    if (!loop) src.onended = () => { if (gen === A.playGen && A.au.playing === which) { A.au.playing = null; A.emit("playstate"); } };
     A.emit("playstate"); return true;
   };
-  A.stop = (silent) => { if (src) { try { src.onended = null; src.stop(); } catch (e) {} src = null; } const was = A.au.playing; A.au.playing = null; if (!silent && was) A.emit("playstate"); };
+  A.stop = (silent) => { A.playGen++; killAll(); const was = A.au.playing; A.au.playing = null; if (!silent && was) A.emit("playstate"); };
   // where playback is, in seconds of the playing buffer (-1 when stopped)
   A.posSec = () => {
+    if (pending && A.ctx().currentTime >= pending.when) promote();
     if (!A.au.playing || !A.au.buf) return -1; const d = A.au.buf.duration; let p = off + Math.max(0, A.ctx().currentTime - t0);
     if (!A.au.loopPlay) return Math.min(p, d);
     if (region) { const [a, b] = region; if (p >= b) p = a + ((p - a) % (b - a)); return p; }
@@ -42,12 +59,21 @@
   };
 
   // swap in a fresh loop render on the next loop boundary, so editing never interrupts the groove
+  // (several edits before the loop ends: the newest render takes the waiting one's place, at the same moment)
   A.swapLoop = (buf) => {
     if (A.au.playing !== "loop" || !src) return;
-    const c = A.ctx(); const old = A.au.buf; const pos = (c.currentTime - t0) % old.duration;
-    const left = old.duration - pos; const when = c.currentTime + Math.max(left, 0.02);
-    const prev = src; prev.stop(when); src = start(buf, when, 0, true); t0 = when;
-    setTimeout(() => { if (A.au.playing === "loop") A.au.buf = buf; }, Math.max(0, left * 1000));
+    const c = A.ctx();
+    if (pending && c.currentTime >= pending.when) promote();
+    if (t0 > c.currentTime + 0.005) { // not started yet (a count-in): start the fresh render instead, at the same moment
+      const old = src; live.delete(old); try { old.stop(); old.disconnect(); } catch (e) {}
+      src = start(buf, t0, off, true); A.au.buf = buf; return; }
+    if (pending) { const old = pending.s; live.delete(old); try { old.stop(); old.disconnect(); } catch (e) {}
+      pending.s = start(buf, pending.when, 0, true); pending.buf = buf; return; }
+    const d = A.au.buf.duration, pos = ((((c.currentTime - t0) % d) + d) % d);
+    const when = c.currentTime + Math.max(d - pos, 0.02);
+    src.stop(when);
+    pending = { s: start(buf, when, 0, true), buf, when };
+    pending.timer = setTimeout(promote, Math.max(0, (when - c.currentTime) * 1000));
   };
   // 0..1 position in the playing buffer (-1 when stopped)
   A.pos = () => { const p = A.posSec(); return p < 0 ? -1 : p / A.au.buf.duration; };
