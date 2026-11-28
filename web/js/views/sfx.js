@@ -18,8 +18,8 @@
   const setSize = (s) => Math.max(1, Math.min(16, Math.round(+s.set || 1)));
   let lastVar = 0;
   // what the sound above depends on: the variation-set settings only shape the other export files
-  const sig = (s) => JSON.stringify([s, A.song.seed, A.song.key.root], (k, v) => (SET_KEYS.includes(k) ? undefined : v));
-  const sigVar = (s) => JSON.stringify([s, A.song.seed, A.song.key.root]); // the other files also depend on the ranges
+  const sig = (s) => JSON.stringify([s, A.song.seed, A.song.key.root], (k, v) => (SET_KEYS.includes(k) || k === "ucs" ? undefined : v));
+  const sigVar = (s) => JSON.stringify([s, A.song.seed, A.song.key.root], (k, v) => (k === "ucs" ? undefined : v)); // the other files also depend on the ranges
 
   A.renderSfx = () => {
     const root = $("#v-sfx"); if (!A.song || !root.classList.contains("on")) return;
@@ -32,7 +32,7 @@
     const cat = A.cat ? A.cat.sfx_layers : [];
     let h = '<div class="ehead"><input type="text" id="sfxName" value="' + esc(s.name) + '" aria-label="Sound name" style="font-size:22px;max-width:360px">' +
       '<div class="tools"><button class="btn ink" data-sfxplay="' + esc(s.id) + '">' + (A.au.playing === "sfx:" + s.id ? "Stop" : "Play") + '</button>' +
-      '<button class="btn" id="sfxVary" title="Same design, new random detail">New variation</button><button class="btn ghost" id="sfxDup">Duplicate</button><button class="btn ghost" id="sfxDel">Delete</button></div></div>';
+      '<button class="btn" id="sfxVary" title="Same design, new random detail">New variation</button><button class="btn ghost" id="sfxDup">Duplicate</button><button class="btn ghost" id="sfxPreset" title="Keep this sound to reuse in any project">Save as preset</button><button class="btn ghost" id="sfxDel">Delete</button></div></div>';
     h += '<div class="render"><div class="wave"><canvas id="sfxWave"></canvas></div><div class="stats" id="sfxStats"></div></div>';
     h += '<div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(300px,1fr))">' + s.layers.map((l, i) => {
       const spec = (cat.find((c) => c.id === l.type) || { params: {} }).params;
@@ -54,13 +54,53 @@
     h += '<div class="card" style="padding:16px;gap:10px;flex:1 1 300px;max-width:520px"><span class="lab">Variation set</span>' +
       '<small style="color:var(--muted);line-height:1.45">Games play a random one each time, so repeated sounds (footsteps, hits) never sound copy-pasted. File 1 is the sound above.</small>' +
       sl("Files in export", "set", -1, n, 1, 16, 1) + sl("Pitch range (± semitones)", "pitch_range", -1, s.pitch_range || 0, 0, 3, 0.1) + sl("Volume range (dB quieter)", "vol_range", -1, s.vol_range || 0, 0, 6, 0.5) +
-      '<button class="btn" id="sfxRandom"' + (n > 1 ? "" : " disabled") + '>Play a random variation</button><small id="sfxVarInfo" style="color:var(--muted)"></small></div></div>';
-    ed.innerHTML = h; draw();
+      '<button class="btn" id="sfxRandom"' + (n > 1 ? "" : " disabled") + '>Play a random variation</button><small id="sfxVarInfo" style="color:var(--muted)"></small></div>';
+    h += ucsCard(s) + "</div>";
+    ed.innerHTML = h; draw(); fillUcsList();
   };
   const onoff = (v) => (+v ? "On" : "Off");
   function sl(label, key, i, v, min, max, step, fmt) {
     return '<label class="prm"><span class="t"><span>' + esc(label) + "</span><b>" + esc(fmt ? fmt(v) : (+v).toFixed(step >= 1 ? 0 : 2)) + '</b></span><input type="range" data-sk="' + key + '" data-li="' + i + '" min="' + min + '" max="' + max + '" step="' + step + '" value="' + v + '"' + (fmt === onoff ? ' data-onoff="1"' : fmt ? ' data-note="1"' : "") + "></label>";
   }
+
+  // ---------------------------------------------------------------- library info (UCS: the industry's sound-effect categories)
+  let ucs = null, ucsLoading = null;
+  const loadUcs = () => ucsLoading || (ucsLoading = fetch("ucs.json").then((r) => r.json()).then((d) => { ucs = d; A.renderSfx(); }).catch(() => {}));
+  const ucsRow = (id) => (ucs ? ucs.rows.find((r) => r[0] === id) : null);
+  const ucsSafe = (t) => String(t || "").replace(/[_\\/:*?"<>|]/g, " ").replace(/\s+/g, " ").trim();
+  function ucsCard(s) {
+    loadUcs(); const u = s.ucs || {}, row = ucsRow(u.catid), lib = A.song.library || {};
+    const fx = ucsSafe(u.fxname || s.name), n = setSize(s);
+    const file = u.catid ? u.catid + "_" + fx + (n > 1 ? " 01" : "") + "_" + (ucsSafe(lib.creator) || "ODDP") + "_" + (ucsSafe(lib.name || A.song.name) || "Odd Pixel") + ".wav" : null;
+    const inp = (k, label, ph) => '<label class="prm" style="gap:4px"><span class="t"><span>' + label + '</span></span><input type="text" data-ucs="' + k + '" value="' + esc(u[k] || "") + '" placeholder="' + esc(ph) + '"></label>';
+    return '<div class="card" style="padding:16px;gap:10px;flex:1 1 300px;max-width:520px"><span class="lab">Library info (UCS)</span>' +
+      '<small style="color:var(--muted);line-height:1.45">For sound libraries: the industry-standard category, embedded in every exported file. Turn on UCS names in Export to name files by it.</small>' +
+      '<div style="display:flex;gap:8px;align-items:flex-end"><label class="prm" style="flex:1;gap:4px"><span class="t"><span>Category</span></span><input type="text" list="ucsList" data-ucs="catid" value="' + esc(u.catid || "") + '" placeholder="' + (ucs ? "Type to search, e.g. door, laser" : "Loading categories…") + '" autocomplete="off"></label>' +
+      '<button class="btn" id="ucsSuggest" title="Pick a category from the sound\'s name">Suggest</button></div>' +
+      (row ? '<small style="color:var(--muted)">' + esc(row[1] + " › " + row[2] + ": " + row[3]) + "</small>" : u.catid ? '<small style="color:var(--signal)">Not a UCS category</small>' : "") +
+      inp("fxname", "FX name", s.name) + inp("description", "Description", "What it sounds like, how it was made") + inp("keywords", "Keywords", "door wood creak hinge") +
+      (file ? '<small style="color:var(--muted);word-break:break-all">UCS file name: ' + esc(file) + "</small>" : "") + "</div>";
+  }
+  function fillUcsList() {
+    if (!ucs || $("#ucsList")) return;
+    const dl = document.createElement("datalist"); dl.id = "ucsList";
+    dl.innerHTML = ucs.rows.map((r) => '<option value="' + esc(r[0]) + '" label="' + esc(r[1] + " › " + r[2]) + '"></option>').join("");
+    document.body.appendChild(dl);
+  }
+  // best category for a sound, from the words in its name and layers
+  function suggestUcs(s) {
+    if (!ucs) return null;
+    const words = (s.name + " " + s.layers.map((l) => l.type + " " + (l.sound || "") + " " + (l.voice || "") + " " + (l.media_name || "")).join(" "))
+      .toLowerCase().replace(/[^a-z0-9 ]+/g, " ").split(/\s+/).filter((w) => w.length > 2 && !["sound", "layer", "the", "and", "wav", "mp3", "flac", "ogg", "burst", "tone"].includes(w));
+    let best = null;
+    for (const r of ucs.rows) {
+      const syn = (" " + r[4] + " ").toLowerCase(), sub = r[2].toLowerCase(), cat = r[1].toLowerCase(); let sc = 0;
+      for (const w of words) { if (sub === w) sc += 5; if (syn.includes(" " + w + " ")) sc += 3; if (cat.includes(w)) sc += 1; }
+      if (sc > 0 && (!best || sc > best[0])) best = [sc, r];
+    }
+    return best && best[1];
+  }
+  function setUcs(s, row) { A.edit(() => { s.ucs = Object.assign({}, s.ucs, row ? { catid: row[0], category: row[1], subcategory: row[2] } : { catid: "", category: "", subcategory: "" }); }, { render: false }); A.renderSfx(); }
 
   // ---------------------------------------------------------------- recordings
   // Opens the file picker; resolves with a decoded, stored recording ({ media, media_name, media_seconds }) or null.
@@ -115,17 +155,20 @@
 
   A.bindSfx = () => {
     const root = $("#v-sfx");
-    $("#sfxRecipes").innerHTML = Object.entries(RECIPES).map(([k, [l]]) => '<button data-recipe="' + k + '">' + esc(l) + "</button>").join("");
+    $("#sfxRecipes").innerHTML = Object.entries(RECIPES).map(([k, [l]]) => '<button data-recipe="' + k + '">' + esc(l) + "</button>").join("") + '<button data-sfxpreset>From your presets…</button>';
     root.addEventListener("click", async (e) => {
       const t = e.target;
       const rc = t.closest("[data-recipe]"); if (rc) { $("#sfxRecipes").classList.remove("on"); const [label, make] = RECIPES[rc.dataset.recipe];
         const s = { id: A.uid(), name: rc.dataset.recipe === "empty" ? "Sound " + (A.song.sfx.length + 1) : label, layers: make(), reverb: rc.dataset.recipe === "explosion" ? 0.35 : 0.15, crush: 0, width: 0.3, variation: 0 };
         A.edit(() => { A.song.sfx.push(s); }, { render: false }); selId = s.id; A.renderSfx(); if (s.layers.length) A.playSfx(s.id, true); A.onboard("sfx"); return; }
+      if (t.closest("[data-sfxpreset]")) { $("#sfxRecipes").classList.remove("on"); const ns = await A.useSfxPreset(); if (ns) { selId = ns.id; A.renderSfx(); if (ns.layers.length) A.playSfx(ns.id, true); } return; }
       const pl = t.closest("[data-sfxplay]"); if (pl) { e.stopPropagation(); A.playSfx(pl.dataset.sfxplay); return; }
       const it = t.closest("[data-sfx]"); if (it) { selId = it.dataset.sfx; A.renderSfx(); return; }
       const s = sx(); if (!s) return;
       if (t.closest("#sfxRandom")) { playVariation(); return; }
+      if (t.closest("#ucsSuggest")) { const r = suggestUcs(s); if (r) { setUcs(s, r); A.toast("Suggested " + r[0] + " (" + r[1] + " › " + r[2] + "). Change it if it's not right."); } else A.toast("No match from the name: type a word like “door” in Category."); return; }
       if (t.closest("#sfxVary")) { A.edit(() => { s.variation = (s.variation || 0) + 1; }, { render: false }); changed(); return; }
+      if (t.closest("#sfxPreset")) { A.saveSfxPreset(s); return; }
       if (t.closest("#sfxDup")) { const c = A.clone(s); c.id = A.uid(); c.name += " 2"; A.edit(() => { A.song.sfx.push(c); }, { render: false }); selId = c.id; A.renderSfx(); return; }
       if (t.closest("#sfxDel")) { if (await A.confirm("Delete sound", "Delete “" + s.name + "”? You can undo this.", "Delete")) { A.edit(() => { A.song.sfx = A.song.sfx.filter((x) => x !== s); }, { render: false }); selId = null; A.renderSfx(); } return; }
       if (t.closest("#sfxAddRec")) { const r = await pickRecording(); if (!r) return;
@@ -140,6 +183,11 @@
       b.textContent = t.dataset.onoff ? onoff(t.value) : t.dataset.note ? A.nn(+t.value) : (+t.value).toFixed(+t.step >= 1 ? 0 : 2); });
     root.addEventListener("change", async (e) => {
       const t = e.target; const s = sx(); if (!s) return;
+      if (t.dataset.ucs) { const k = t.dataset.ucs, v = t.value.trim();
+        if (k === "catid") { const row = ucsRow(v) || (ucs && ucs.rows.find((r) => r[0].toLowerCase() === v.toLowerCase()));
+          if (v && !row) { A.toast("“" + v + "” isn't a UCS category: pick one from the list."); }
+          setUcs(s, row || null); return; }
+        A.edit(() => { s.ucs = Object.assign({}, s.ucs, { [k]: v }); }, { render: false }); A.renderSfx(); return; }
       if (t.id === "sfxName") { A.edit(() => { s.name = t.value.trim() || "Sound"; }, { render: false }); A.renderSfx(); return; }
       const i = +t.dataset.li;
       if (t.dataset.sk) { const k = t.dataset.sk, v = +t.value;

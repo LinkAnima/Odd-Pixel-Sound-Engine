@@ -7,6 +7,8 @@ extends Node
 ##   OddPixelMusic.play("my_track")                   # start (or bar-synced crossfade to) a track
 ##   OddPixelMusic.play_with_intro("my_track", "riser") # a cue first, track lands when the cue ends
 ##   OddPixelMusic.set_intensity(1.0)                 # 0 ambient .. 3 full (fades layers in/out)
+##   OddPixelMusic.go_to_section("Boss")              # song tracks: jump to a section on the next bar
+##   OddPixelMusic.loop_section("Combat")             # keep repeating a section until release_section()
 ##   OddPixelMusic.cue("my_cue")                      # project cue, quantised to the next beat/bar
 ##   OddPixelMusic.sfx("laser_shot", 0.05)            # a project sound effect (a random one of its variations),
 ##                                                    # with slight random pitch
@@ -47,6 +49,13 @@ var _last_sfx := {}  # sound name -> index of its variation played last
 var _last_beat := -1
 var _last_section := ""
 var _duck_db := 0.0
+var _goto_bar := -1          # pending jump: the section start (bar in the track) to jump to
+var _goto_at_bar := -1       # ...when this bar starts (-1 = the next bar line)
+var _hold_start := -1        # loop_section(): repeat bars [_hold_start, _hold_end)
+var _hold_end := -1
+var _raw_bar := -1           # bar the playback (not the speakers) is in, to catch bar lines for jumps
+var _beat_shift := 0         # keeps beat()/bar() numbers running on across jumps
+var _jumped := false
 
 
 func _ready() -> void:
@@ -135,6 +144,11 @@ func play(track: String, quantize_to_bar := true) -> void:
 	_loops = 0
 	_last_beat = -1
 	_last_section = ""
+	_goto_bar = -1
+	_hold_start = -1
+	_hold_end = -1
+	_raw_bar = -1
+	_beat_shift = 0
 	if old.playing:
 		p.volume_db = -40.0
 		p.play()
@@ -215,23 +229,122 @@ func time_to_next(unit := "beat") -> float:
 func _process(_delta: float) -> void:
 	if current == "":
 		return
+	_section_jumps()
 	var pos := position()
-	if pos + 0.5 < _last_pos:
+	if pos + 0.5 < _last_pos and not _jumped:
 		_loops += 1
+	_jumped = false
 	_last_pos = pos
 	var info := track_info()
 	var beats_per_loop := int(info.get("bars", 1)) * 4
-	var b := _loops * beats_per_loop + int(floor(pos / beat_seconds()))
+	var b := _loops * beats_per_loop + int(floor(pos / beat_seconds())) + _beat_shift
 	if b != _last_beat:
 		_last_beat = b
 		beat.emit(b)
 		if b % 4 == 0:
 			var bar_i := int(b / 4.0)
 			bar.emit(bar_i)
-			var sec := _section_at(bar_i % int(info.get("bars", 1)))
+			var sec := _section_at(int(floor(pos / (beat_seconds() * 4.0))) % int(info.get("bars", 1)))
 			if sec != _last_section:
 				_last_section = sec
 				section_changed.emit(sec)
+
+
+# ---------------------------------------------------------------- song sections (horizontal re-sequencing)
+
+func sections() -> Array:
+	## Section names of the playing track, in order (song tracks; a loop has none).
+	return track_info().get("sections", []).map(func(s): return str(s[0]))
+
+
+func current_section() -> String:
+	return _last_section
+
+
+func go_to_section(section_name: String, when := "bar") -> void:
+	## Jump to a section of the playing song track, on the beat grid: when = "bar" (next bar line) or
+	## "section" (when the current section ends). The music keeps its timing; a 10 ms dip hides the cut.
+	var start := _section_start(section_name)
+	if start < 0:
+		push_warning("OddPixelMusic: no section %s in %s" % [section_name, current])
+		return
+	_goto_bar = start
+	_goto_at_bar = _section_end(_bar_in_track()) if when == "section" else -1
+	if _hold_start >= 0 and start != _hold_start:
+		release_section()
+
+
+func next_section(when := "bar") -> void:
+	var names := sections()
+	var i := names.find(current_section())
+	if not names.is_empty():
+		go_to_section(names[(i + 1) % names.size()], when)
+
+
+func loop_section(section_name := "") -> void:
+	## Keep repeating a section (the current one if no name) until release_section(): boss phases, menus, waiting.
+	var start := _section_start(section_name) if section_name != "" else _section_start(current_section())
+	if start < 0:
+		return
+	_hold_start = start
+	_hold_end = _section_end(start)
+	if section_name != "" and section_name != current_section():
+		go_to_section(section_name)
+
+
+func release_section() -> void:
+	_hold_start = -1
+	_hold_end = -1
+
+
+func _section_start(section_name: String) -> int:
+	for s in track_info().get("sections", []):
+		if str(s[0]) == section_name:
+			return int(s[1])
+	return -1
+
+
+func _section_end(bar_in_track: int) -> int:
+	## The bar where the section holding bar_in_track ends (the next section's start, or the track's end).
+	var end := int(track_info().get("bars", 1))
+	for s in track_info().get("sections", []):
+		if int(s[1]) > bar_in_track:
+			end = mini(end, int(s[1]))
+	return end
+
+
+func _bar_in_track() -> int:
+	var bar_s := beat_seconds() * 4.0
+	return int(floor(_players[_active].get_playback_position() / bar_s)) if bar_s > 0.0 else 0
+
+
+func _section_jumps() -> void:
+	## On each bar line of the playback, do a pending jump or the loop of a held section.
+	var p := _players[_active]
+	if not p.playing:
+		return
+	var bar_s := beat_seconds() * 4.0
+	var raw := p.get_playback_position()
+	var bar_now := int(floor(raw / bar_s))
+	if bar_now == _raw_bar:
+		return
+	_raw_bar = bar_now
+	var target := -1
+	if _goto_bar >= 0 and (_goto_at_bar < 0 or bar_now >= _goto_at_bar or bar_now == 0):
+		target = _goto_bar
+		_goto_bar = -1
+	elif _hold_start >= 0 and (bar_now >= _hold_end or bar_now < _hold_start):  # (also when the song wrapped)
+		target = _hold_start
+	if target < 0 or target == bar_now:
+		return
+	var overshoot := raw - bar_now * bar_s  # time since the bar line: keeps the beat grid exact
+	_beat_shift -= (target - bar_now) * 4
+	_jumped = true
+	_raw_bar = target
+	var vol := p.volume_db
+	p.volume_db = vol - 30.0
+	p.seek(target * bar_s + overshoot)
+	create_tween().tween_property(p, "volume_db", vol, 0.01)
 
 
 func _section_at(bar_in_loop: int) -> String:

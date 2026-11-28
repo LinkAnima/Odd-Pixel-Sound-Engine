@@ -139,7 +139,7 @@
       A.projects = A.store.get("ops.projects", {}); Object.values(A.projects).forEach(A.normalize); current = A.store.get("ops.current", null);
     }
     fillRoots(); bindHeader();
-    A.bindProjects(); A.bindStudio(); A.bindSong(); A.bindMixer(); A.bindCues(); A.bindSfx(); A.bindExport(); A.bindHelp();
+    A.bindProjects(); A.bindStudio(); A.bindSong(); A.bindMixer(); A.bindCues(); A.bindSfx(); A.bindExport(); A.bindHelp(); A.bindMeters();
     document.addEventListener("keydown", onKey);
     document.addEventListener("click", (e) => {
       const mb = e.target.closest("[data-menu]");

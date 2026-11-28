@@ -36,7 +36,10 @@
         catch (err) { A.toast("Couldn't read that MIDI file: " + err.message); } return;
       }
       try { const s = JSON.parse(await f.text()); if (!s.parts || !s.bpm) throw new Error("not a project file");
-        if (A.projects[s.id]) s.id = A.uid(); s.updated = Date.now(); A.normalize(s); persist(s); A.renderProjects(); A.toast("Imported " + s.name); }
+        const media = s.media; delete s.media;  // recordings travel inside the project file
+        if (A.projects[s.id]) s.id = A.uid(); s.updated = Date.now(); A.normalize(s);
+        const n = media ? await A.unpackMedia(s, media) : 0;
+        persist(s); A.renderProjects(); A.toast("Imported " + s.name + (n ? " with " + n + " recording" + (n === 1 ? "" : "s") : "")); }
       catch (err) { A.toast("Couldn't import: " + err.message); }
     });
     $("#v-projects").addEventListener("click", async (e) => {

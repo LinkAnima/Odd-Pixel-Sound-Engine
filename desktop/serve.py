@@ -26,7 +26,7 @@ import scipy.signal, scipy.io.wavfile, scipy.ndimage  # noqa: F401
 threading.stack_size(32 * 1024 * 1024)
 
 APP = "Odd Pixel Sound Engine"
-VERSION = "6.2.0"
+VERSION = "6.3.0"
 FROZEN = getattr(sys, "frozen", False)
 BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WEB = os.path.join(BASE, "web")
@@ -198,6 +198,75 @@ def save_media(pid, mid, data):
     return info
 
 
+def export_project_file(song):
+    """One .ops.json with the project's recordings inside (base64 WAV), in Documents/.../Project files, so a
+    project can move to another computer or to the browser version (Import project)."""
+    import base64
+    save_project(song)
+    media = {}
+    for mid in WEB_ENGINE.media_used(song):
+        f = media_path(song.get("id"), mid)
+        if os.path.isfile(f):
+            name = next((l.get("media_name") for s_ in song.get("sfx", []) for l in s_.get("layers", []) if l.get("media") == mid), mid)
+            with open(f, "rb") as fh:
+                media[mid] = {"name": name, "wav": base64.b64encode(fh.read()).decode()}
+    folder = os.path.join(DATA, "Project files")
+    os.makedirs(folder, exist_ok=True)
+    name = WEB_ENGINE._slug(song.get("name")) + ".ops.json"
+    write_json(os.path.join(folder, name), dict(song, media=media) if media else song)
+    return {"name": name, "folder": folder, "recordings": len(media)}
+
+
+PRESETS = os.path.join(DATA, "presets")
+
+
+def list_presets():
+    """Your preset library: plain .json files (one per preset) you can back up or share."""
+    out = []
+    if os.path.isdir(PRESETS):
+        for f in sorted(os.listdir(PRESETS)):
+            if f.endswith(".json"):
+                try:
+                    with open(os.path.join(PRESETS, f), encoding="utf-8") as fh:
+                        p = json.load(fh)
+                    if isinstance(p, dict) and p.get("kind") in ("sfx", "part") and isinstance(p.get("data"), dict):
+                        out.append(p)
+                except Exception as e:
+                    log.warning("skipped preset %s: %s", f, e)
+    out.sort(key=lambda p: -(p.get("created") or 0))
+    return {"presets": out}
+
+
+def save_preset(preset, pid=None):
+    """A sound-effect preset carries the recordings it uses, so it works in any project."""
+    import base64
+    if not isinstance(preset, dict) or preset.get("kind") not in ("sfx", "part") or not ID_OK.match(str(preset.get("id", ""))):
+        raise ValueError("bad preset")
+    if preset["kind"] == "sfx" and pid:
+        media = {}
+        for l in preset["data"].get("layers", []):
+            mid = l.get("media") if l.get("type") == "sample" else None
+            if mid and mid not in media:
+                f = media_path(pid, mid)
+                if not os.path.isfile(f):
+                    raise ValueError("the recording \u201c%s\u201d is missing from this project" % (l.get("media_name") or mid))
+                with open(f, "rb") as fh:
+                    media[mid] = {"name": l.get("media_name") or "recording", "wav": base64.b64encode(fh.read()).decode()}
+        if media:
+            preset["media"] = media
+    write_json(os.path.join(PRESETS, preset["id"] + ".json"), preset)
+    return {"ok": True, "id": preset["id"]}
+
+
+def delete_preset(pid):
+    if not isinstance(pid, str) or not ID_OK.match(pid):
+        raise ValueError("bad preset id")
+    f = os.path.join(PRESETS, pid + ".json")
+    if os.path.isfile(f):
+        os.remove(f)
+    return {"ok": True}
+
+
 def write_json(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
@@ -316,14 +385,25 @@ def export_to_disk(song, options, fmt):
         if fmt not in FORMATS_OK:
             raise RuntimeError(fmt.upper() + " export isn't available in this copy of the app")
         from concurrent.futures import ThreadPoolExecutor
-        godot = os.path.join(root, "godot") + os.sep
-        # Godot can't import FLAC, and MP3 loops get a gap from the encoder's start padding: the Godot pack stays
-        # WAV unless the format is OGG (which Godot loops seamlessly).
+        packs = [os.path.join(root, d) + os.sep for d in ("godot", "unity")]
+        unreal = os.path.join(root, "unreal") + os.sep
+        # Godot and Unity can't import FLAC, and MP3 loops get a gap from the encoder's start padding: their packs
+        # stay WAV unless the format is OGG (which both loop seamlessly). The Unreal pack is always WAV.
+        def convert(path):
+            p = os.path.realpath(path)
+            return not p.startswith(unreal) and (fmt == "ogg" or not any(p.startswith(d) for d in packs))
         jobs = [os.path.join(dp, n) for dp, _, names in os.walk(dest) for n in names
-                if n.endswith(".wav") and (fmt == "ogg" or not os.path.realpath(os.path.join(dp, n)).startswith(godot))]
+                if n.endswith(".wav") and convert(os.path.join(dp, n))]
         album, bits = song.get("name") or "", options.get("bits", 16)
         with ThreadPoolExecutor(max(2, min(8, os.cpu_count() or 2))) as pool:
             list(pool.map(lambda w: encode_audio(w, fmt, album, bits), jobs))
+        for dirpath, _, names in os.walk(dest):  # the sound-effect metadata list names the converted files
+            if "metadata.csv" in names:
+                p = os.path.join(dirpath, "metadata.csv")
+                with open(p, encoding="utf-8", newline="") as fh:
+                    txt = fh.read()
+                with open(p, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(re.sub(r"\.wav(?=,)", "." + fmt, txt))
         if fmt == "ogg":
             for dirpath, _, names in os.walk(dest):  # point the Godot manifest at the .ogg files
                 for n in names:
@@ -403,6 +483,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/ping":
             LAST_PING = time.time()
             return self._send(200, {"ok": True})
+        if path == "/api/presets":
+            return self._send(200, list_presets())
         if path in ("", "/"):
             path = "/index.html"
         if path == "/worker.js":
@@ -445,6 +527,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True})
             if path == "/api/project/save":
                 return self._send(200, save_project(body["song"]))
+            if path == "/api/project/export_file":
+                return self._send(200, export_project_file(body["song"]))
+            if path == "/api/presets/save":
+                return self._send(200, save_preset(body["preset"], body.get("project")))
+            if path == "/api/presets/delete":
+                return self._send(200, delete_preset(body["id"]))
             if path == "/api/project/delete":
                 return self._send(200, delete_project(body["id"]))
             if path == "/api/history/save":
@@ -543,10 +631,16 @@ def selftest():
     head, _ = engine_call("render_sfx", [json.dumps(song), "fx1", 2])
     assert head["kind"] == "audio" and head["n"] > 0.6 * WEB_ENGINE.SR * 0.8, head
     say("recording + variation ok: %d samples, %s semitones, %s dB" % (head["n"], head["stats"]["pitch"], head["stats"]["gain_db"]))
+    save_preset({"id": "selftestp", "kind": "sfx", "name": "Selftest", "created": 1, "data": song["sfx"][0]}, "selftest")
+    p = next(x for x in list_presets()["presets"] if x["id"] == "selftestp")
+    assert "rec1" in p.get("media", {}), "preset lost its recording"
+    delete_preset("selftestp")
+    assert not any(x["id"] == "selftestp" for x in list_presets()["presets"])
+    say("presets ok: saved with its recording, listed, deleted")
     head, _ = engine_call("render", [json.dumps(song), "loop"])
     assert head["kind"] == "audio" and head["n"] > 0, head
     say("render ok: %d samples in %d ms, %s LUFS" % (head["n"], head["stats"]["render_ms"], head["stats"]["lufs"]))
-    opts = {"loop": True, "midi": True, "godot": True, "sfx": True, "bits": 16}
+    opts = {"loop": True, "midi": True, "godot": True, "unity": True, "unreal": True, "sfx": True, "bits": 16}
     assert FORMATS_OK == ["wav", "flac", "ogg", "mp3"], "encoders missing: " + str(FORMATS_OK)
     for fmt in FORMATS_OK:
         out = {}  # on a thread, like a real request: catches stack-size crashes in the encoders
@@ -559,7 +653,15 @@ def selftest():
         pack = {os.path.splitext(n)[1] for _, _, ns in os.walk(os.path.join(r["path"], "godot", "music")) for n in ns
                 if n.endswith((".wav", ".ogg", ".mp3", ".flac"))}
         assert pack == {".ogg" if fmt == "ogg" else ".wav"}, "Godot pack: %s" % pack
-        sfx = sorted(n for _, _, ns in os.walk(os.path.join(r["path"], "sfx")) for n in ns)
+        unity = os.path.join(r["path"], "unity", "OddPixelMusic")
+        assert os.path.isfile(os.path.join(unity, "OddPixelMusic.cs")), "Unity script missing"
+        um = json.load(open(os.path.join(unity, "Resources", "OddPixelMusic", "oddpixel_music.json"), encoding="utf-8"))
+        assert um["tracks"] and um["sfx"][0]["files"], "Unity manifest"
+        uext = {os.path.splitext(n)[1] for _, _, ns in os.walk(os.path.join(unity, "Resources")) for n in ns if not n.endswith(".json")}
+        assert uext == {".ogg" if fmt == "ogg" else ".wav"}, "Unity pack: %s" % uext
+        rext = {os.path.splitext(n)[1] for _, _, ns in os.walk(os.path.join(r["path"], "unreal")) for n in ns if not n.endswith((".csv", ".txt"))}
+        assert rext == {".wav"}, "Unreal pack: %s" % rext
+        sfx = sorted(n for _, _, ns in os.walk(os.path.join(r["path"], "sfx")) for n in ns if n != "metadata.csv")
         assert sfx == ["sfx_selftest_hit_%02d.%s" % (i, fmt) for i in (1, 2, 3)], sfx
         say("export %s ok: %d files" % (fmt, r["files"]))
     # 48 kHz, mono sound effects, loop points in the loop file

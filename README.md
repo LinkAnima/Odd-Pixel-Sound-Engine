@@ -5,11 +5,20 @@ The same interface and the same engine run in two places:
 
 - **Desktop app** (Windows, Mac, Linux): a normal app with its own window, menus and icon. The Python engine runs
   natively, so it renders faster. Projects are saved as folders in *Documents / Odd Pixel Sound Engine*, and exports
-  (WAV or OGG, stems, MIDI, the Godot pack) go straight into those folders. Works offline.
-- **Sound designer features**: export as WAV, FLAC, OGG or MP3 (desktop app) at 44.1 or 48 kHz; loop files carry
-  their loop points (WAV `smpl` chunk); sound effects can export as variation sets (`name_01` … `name_16`, with
-  random pitch and level ranges; the Godot script plays a random one, never the same twice in a row), in mono for
-  3D sound; and your own recordings (WAV, FLAC, OGG, MP3, AIFF) can be layered into sound effects.
+  (audio, stems, MIDI, the game engine packs) go straight into those folders. Works offline.
+- **Sound designer features**: export as WAV, FLAC, OGG or MP3 (in both the app and the browser) at 44.1 or 48 kHz;
+  loop files carry their loop points (WAV `smpl` chunk); sound effects can export as variation sets (`name_01` …
+  `name_16`, with random pitch and level ranges), in mono for 3D sound; your own recordings (WAV, FLAC, OGG, MP3,
+  AIFF) can be layered into sound effects, and project files carry those recordings with them.
+  - **Meters**: spectrum analyser, L/R peak with clip lights, and momentary / short-term loudness (LUFS).
+  - **UCS naming**: pick a Universal Category System category for each sound; files are named
+    `CatID_FXName_CreatorID_SourceID`, and WAVs carry BWF (`bext`), `LIST/INFO` and `iXML` metadata, with a
+    `metadata.csv` for library tools.
+  - **Your presets**: save a sound effect (with its recordings) or a part's instrument and reuse it in any project.
+    Presets are only used when you pick one: new projects still start from a clean slate.
+- **Game engine packs**: Godot (`OddPixelMusic.gd`: layers, intensity, cues, variation sets, and section control:
+  `go_to_section("boss")`, `next_section()`, `loop_section("calm")`, which jump on the next bar), Unity
+  (`OddPixelMusic.cs`, the same features with sample-accurate scheduling) and Unreal (WAVs plus DataTable CSVs).
 - **Web app** (`web/`): runs the Python engine in the browser with Pyodide. Upload `web/` to any static host
   (GitHub Pages, Netlify, Cloudflare Pages) and open `index.html`.
 
@@ -30,10 +39,10 @@ These warnings appear because the app isn't code-signed with a paid developer ce
 GitHub builds and tests the apps every time you push to `main` (see the **Actions** tab). To publish a release:
 
 1. Go to **Releases › Draft a new release**.
-2. Under **Choose a tag**, type a new version such as `v6.2.1` and pick **Create new tag**.
+2. Under **Choose a tag**, type a new version such as `v6.3.1` and pick **Create new tag**.
 3. Click **Publish release**. About 15 minutes later, the installers are attached to it.
 
-Before each build is published, GitHub tests the engine on its own (render, then export WAV, OGG and MIDI) and the
+Before each build is published, GitHub tests the engine on its own (render, then export every format and the game engine packs) and the
 finished app (start it, render, check the fonts and the projects folder, take a screenshot) on every system.
 
 ## Running from source
@@ -69,5 +78,10 @@ electron/                the desktop app: window, menus, installers (electron-bu
 - [NumPy](https://numpy.org) and [SciPy](https://scipy.org) (BSD-3-Clause)
 - [soundfile](https://github.com/bastibe/python-soundfile) (BSD-3-Clause), which includes
   [libsndfile](https://libsndfile.github.io/libsndfile/) (LGPL-2.1), used for OGG export in the desktop app
+- [wasm-media-encoders](https://github.com/arseneyr/wasm-media-encoders) 0.7.0 (MIT), which includes
+  [LAME](https://lame.sourceforge.io) (LGPL-2.0) and [libvorbis](https://xiph.org/vorbis/) (BSD-3-Clause), used for
+  MP3 and OGG export in the browser
+- The [Universal Category System](https://universalcategorysystem.com) 8.2.1 category list (public domain), taken from
+  [foley](https://github.com/reeleehq/foley) (MIT)
 - [Space Grotesk](https://github.com/floriankarsten/space-grotesk) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)
   fonts (SIL Open Font License 1.1), from [Fontsource](https://fontsource.org)

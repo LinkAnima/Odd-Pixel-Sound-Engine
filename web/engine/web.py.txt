@@ -1135,7 +1135,51 @@ def _smpl_chunk(n, rate):
     return b"smpl" + struct.pack("<I", len(head) + len(loop)) + head + loop
 
 
-def _wav_bytes(L, R, bits=16, rate=SR, loop=False, mono=False):
+def _chunk(cid, body):
+    import struct
+    body = bytes(body)
+    return cid.encode() + struct.pack("<I", len(body)) + body + (b"\0" if len(body) % 2 else b"")
+
+
+def _ascii(t, n=None):
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(t or "")).encode("ascii", "ignore").decode()
+    return t if n is None else t[:n]
+
+
+def _meta_chunks(meta, n, rate):
+    """Library metadata for a WAV: 'bext' (Broadcast WAV: description, originator, date, loudness), a LIST/INFO
+    tag list (title, artist, album, comment, keywords) and iXML with the UCS fields Soundminer and BaseHead read."""
+    import struct, time as _t
+    from xml.sax.saxutils import escape
+    m = meta or {}
+    desc = m.get("description") or m.get("title") or ""
+    lt = _t.localtime()
+    bext = (_ascii(desc, 256).encode().ljust(256, b"\0") + b"Odd Pixel Sound Engine".ljust(32, b"\0") +
+            _ascii(m.get("creator") or "", 32).encode().ljust(32, b"\0") +
+            _t.strftime("%Y-%m-%d", lt).encode() + _t.strftime("%H:%M:%S", lt).encode() +
+            struct.pack("<IIH", 0, 0, 2) + b"\0" * 64)
+    def loud(v):  # bext v2 loudness fields: hundredths of LU / dB, 0x7FFF = not measured
+        return int(round(v * 100)) if isinstance(v, (int, float)) and np.isfinite(v) else 0x7FFF
+    bext += struct.pack("<hhhhh", loud(m.get("lufs")), 0x7FFF, loud(m.get("true_peak")), 0x7FFF, 0x7FFF) + b"\0" * 180
+    info = b""
+    for k, v in (("INAM", m.get("title")), ("IART", m.get("artist") or "Odd Pixel"), ("IPRD", m.get("album")),
+                 ("ICMT", desc), ("IKEY", m.get("keywords")), ("IGNR", m.get("category")),
+                 ("ISFT", "Odd Pixel Sound Engine"), ("ICRD", _t.strftime("%Y-%m-%d", lt))):
+        if v:
+            info += _chunk(k, str(v).encode("utf-8") + b"\0")
+    user = {"CATID": m.get("catid"), "CATEGORY": m.get("category"), "SUBCATEGORY": m.get("subcategory"),
+            "CATEGORYFULL": (m.get("category") or "") + ("-" + m["subcategory"] if m.get("subcategory") else ""),
+            "FXNAME": m.get("fxname"), "DESCRIPTION": desc, "KEYWORDS": m.get("keywords"),
+            "DESIGNER": m.get("creator"), "LIBRARY": m.get("library"), "TRACKTITLE": m.get("title"),
+            "MANUFACTURER": "Odd Pixel", "EMBEDDER": "Odd Pixel Sound Engine"}
+    xml = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?><BWFXML><IXML_VERSION>1.61</IXML_VERSION>" +
+           "<PROJECT>" + escape(str(m.get("album") or "")) + "</PROJECT><NOTE>" + escape(desc) + "</NOTE><USER>" +
+           "".join("<%s>%s</%s>" % (k, escape(str(v)), k) for k, v in user.items() if v and v != "-") + "</USER></BWFXML>")
+    return _chunk("bext", bext), _chunk("LIST", b"INFO" + info), _chunk("iXML", xml.encode("utf-8"))
+
+
+def _wav_bytes(L, R, bits=16, rate=SR, loop=False, mono=False, meta=None):
     import struct
     from scipy.io import wavfile
     L, R = _resample(np.asarray(L, float), rate, loop), _resample(np.asarray(R, float), rate, loop)
@@ -1145,11 +1189,29 @@ def _wav_bytes(L, R, bits=16, rate=SR, loop=False, mono=False):
         wavfile.write(b, rate, y.astype(np.float32))
     else:
         wavfile.write(b, rate, (np.clip(y, -1, 1) * 32767).astype(np.int16))
-    data = bytearray(b.getvalue())
+    raw = b.getvalue()
+    if meta is None and not loop:
+        return raw
+    chunks, i = [], 12  # re-assemble: fmt (and fact), bext, data, LIST, iXML, smpl
+    while i + 8 <= len(raw):
+        cid, size = raw[i:i + 4], struct.unpack("<I", raw[i + 4:i + 8])[0]
+        chunks.append((cid, raw[i:i + 8 + size + (size & 1)]))
+        i += 8 + size + (size & 1)
+    out = b"".join(c for cid, c in chunks if cid != b"data")
+    if meta is not None:
+        bext, info, ixml = _meta_chunks(meta, len(y), rate)
+        out += bext + b"".join(c for cid, c in chunks if cid == b"data") + info + ixml
+    else:
+        out += b"".join(c for cid, c in chunks if cid == b"data")
     if loop:
-        data += _smpl_chunk(len(y), rate)
-        struct.pack_into("<I", data, 4, len(data) - 8)  # RIFF size
-    return bytes(data)
+        out += _smpl_chunk(len(y), rate)
+    return b"RIFF" + struct.pack("<I", 4 + len(out)) + b"WAVE" + out
+
+
+def _ucs_field(s):
+    """One field of a UCS file name: no underscores (they separate the fields) or characters files can't hold."""
+    import re
+    return re.sub(r"\s+", " ", re.sub(r'[_\\/:*?"<>|]', " ", str(s or ""))).strip()
 
 
 def _slug(s):
@@ -1200,8 +1262,19 @@ def export(song_json, options_json):
     rate = 48000 if int(opt.get("rate", SR) or SR) == 48000 else SR
     mono_sfx = bool(opt.get("mono_sfx"))
 
-    def wav(L, R, loop=False, mono=False):
-        return _wav_bytes(L, R, bits, rate, loop, mono)
+    lib = song.get("library") or {}
+    creator = _ucs_field(lib.get("creator") or "")
+    library = _ucs_field(lib.get("name") or song.get("name") or "Odd Pixel")
+    use_ucs = bool(opt.get("ucs"))
+    base_meta = {"album": song.get("name", ""), "artist": "Odd Pixel", "creator": creator, "library": library}
+    key = f'{song["key"]["root"]} {song["key"]["mode"]}' if isinstance(song.get("key"), dict) else ""
+
+    def music_meta(title, what, stats=None):
+        return dict(base_meta, title=title, description=f'{song.get("name", "")}: {what}, {song.get("bpm")} BPM'
+                    + (f", key {key}" if key else ""), keywords=f"music {what.lower()} game", **(stats or {}))
+
+    def wav(L, R, loop=False, mono=False, meta=None):
+        return _wav_bytes(L, R, bits, rate, loop, mono, meta)
 
     name = _slug(song.get("name", "track"))
     zb = io.BytesIO()
@@ -1216,11 +1289,12 @@ def export(song_json, options_json):
     if opt.get("long") and "loop" not in modes:
         modes.insert(0, "loop")
     cue_files = {}
-    if opt.get("cues") or opt.get("godot"):
+    packs = opt.get("godot") or opt.get("unity") or opt.get("unreal")
+    if opt.get("cues") or packs:
         for c in song.get("cues", []):
             r = render_cue(song, c["id"])
             f = f"{name}__cue_{_slug(c.get('name', c['id']))}.wav"
-            z.writestr(f"{name}/cues/{f}", wav(r["L"], r["R"]))
+            z.writestr(f"{name}/cues/{f}", wav(r["L"], r["R"], meta=music_meta(f[:-4], "Cue " + str(c.get("name", "")))))
             q = c.get("quantize", "beat")
             cue_files[_slug(c.get("name", c["id"]))] = {
                 "file": f, "quantize": q, "content_bars": float(c.get("bars", 1)),
@@ -1236,13 +1310,14 @@ def export(song_json, options_json):
         scale = core.LAST_SCALE
         mL, mR = _deliver(L, R, song)
         if (mode == "loop" and opt.get("loop")) or mode == "song":
-            z.writestr(f"{name}/{tag}.wav", wav(mL, mR, loop=mode == "loop"))
             report[tag] = _stats(mL, mR, T.bpm)
+            z.writestr(f"{name}/{tag}.wav", wav(mL, mR, loop=mode == "loop", meta=music_meta(
+                tag, "Loop" if mode == "loop" else "Song", {k: report[tag].get(k) for k in ("lufs", "true_peak")})))
         gain = 1.0
         if np.abs(L).max() > 0:
             gain = float(np.sqrt((mL ** 2).mean() + 1e-20) / np.sqrt((L ** 2).mean() + 1e-20))
         layer_files = {}
-        if opt.get("layers") or opt.get("godot"):
+        if opt.get("layers") or packs:
             groups = {}
             for bus, p in bus_of.items():
                 groups.setdefault(p.get("layer") or "harmony", set()).add(bus)
@@ -1252,13 +1327,15 @@ def export(song_json, options_json):
                 if layer in groups:
                     a, b = _render_T(T, kw, solo=groups[layer], stem_scale=scale)
                     f = f"{tag}__layer_{layer}.wav"
-                    z.writestr(f"{name}/layers/{f}", wav(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), loop=mode == "loop"))
+                    z.writestr(f"{name}/layers/{f}", wav(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), loop=mode == "loop",
+                                                         meta=music_meta(f[:-4], "Layer " + layer)))
                     layer_files[layer] = f
         if opt.get("stems"):
             for bus, p in bus_of.items():
                 a, b = _render_T(T, kw, solo={bus}, stem_scale=scale)
                 z.writestr(f"{name}/stems/{tag}__{_slug(p.get('name', bus))}.wav",
-                           wav(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), loop=mode == "loop"))
+                           wav(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), loop=mode == "loop",
+                               meta=music_meta(f"{tag}__{_slug(p.get('name', bus))}", "Stem " + str(p.get("name", bus)))))
         if opt.get("midi"):
             old = core.NOTE_LOG
             core.NOTE_LOG = log = []
@@ -1298,35 +1375,60 @@ def export(song_json, options_json):
                 a, b = _render_T(Lt, kwl)
                 if opt.get("long"):
                     la, lb = _deliver(a, b, song)
-                    z.writestr(f"{name}/{name}_long.wav", wav(la, lb, loop=True))
                     report[f"{name}_long"] = _stats(la, lb, T.bpm)
+                    z.writestr(f"{name}/{name}_long.wav", wav(la, lb, loop=True, meta=music_meta(
+                        f"{name}_long", "Long loop", {k: report[f"{name}_long"].get(k) for k in ("lufs", "true_peak")})))
                 if opt.get("album") and not (song.get("song") or {}).get("sections"):
                     aa, ab = _album(a, b, song)
-                    z.writestr(f"{name}/{name}_album.wav", wav(aa, ab))
+                    z.writestr(f"{name}/{name}_album.wav", wav(aa, ab, meta=music_meta(f"{name}_album", "Album version")))
                     report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
         if mode == "song" and opt.get("album"):
             aa, ab = _album(L, R, song)
-            z.writestr(f"{name}/{name}_album.wav", wav(aa, ab))
+            z.writestr(f"{name}/{name}_album.wav", wav(aa, ab, meta=music_meta(f"{name}_album", "Album version")))
             report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
     if opt.get("album") and not opt.get("song") and (song.get("song") or {}).get("sections"):
         T, kw, _ = build(song, "song")
         if T.buses:
             a, b = _render_T(T, kw)
             aa, ab = _album(a, b, song)
-            z.writestr(f"{name}/{name}_album.wav", wav(aa, ab))
+            z.writestr(f"{name}/{name}_album.wav", wav(aa, ab, meta=music_meta(f"{name}_album", "Album version")))
             report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
+    csv_rows = []
     if opt.get("sfx"):
+        import studio as _studio
         for sx in song.get("sfx", []):
             slug = _slug(sx.get("name", sx["id"]))
             count = max(1, min(16, int(sx.get("set", 1) or 1)))
+            u = sx.get("ucs") or {}
+            fxname = _ucs_field(u.get("fxname") or sx.get("name") or slug)
+            catid = _ucs_field(u.get("catid") or "").replace(" ", "")
             files = []
             for i in range(count):
                 r = render_sfx(song, sx["id"], i)
-                f = f"sfx_{slug}.wav" if count == 1 else f"sfx_{slug}_{i + 1:02d}.wav"
-                z.writestr(f"{name}/sfx/{f}", wav(r["L"], r["R"], mono=mono_sfx))
+                fx_i = fxname + (f" {i + 1:02d}" if count > 1 else "")
+                if use_ucs and catid:  # UCS: CatID_FXName_CreatorID_SourceID
+                    f = f"{catid}_{fx_i}_{creator or 'ODDP'}_{library}.wav"
+                else:
+                    f = f"sfx_{slug}.wav" if count == 1 else f"sfx_{slug}_{i + 1:02d}.wav"
+                lv = _studio.lufs(r["L"], r["R"])
+                meta = dict(base_meta, title=fx_i, fxname=fx_i, description=u.get("description") or sx.get("name", ""),
+                            keywords=u.get("keywords") or "", catid=catid, category=u.get("category") or "",
+                            subcategory=u.get("subcategory") or "", lufs=lv if np.isfinite(lv) else None,
+                            true_peak=_studio.true_peak(r["L"], r["R"]))
+                z.writestr(f"{name}/sfx/{f}", wav(r["L"], r["R"], mono=mono_sfx, meta=meta))
                 files.append(f"sfx/{f}")
+                csv_rows.append([f, catid, meta["category"], meta["subcategory"], fx_i, meta["description"],
+                                 meta["keywords"], creator, library, round(len(r["L"]) / SR, 3)])
             # one file: its path; a variation set: the list (the Godot script picks one at random)
             manifest["sfx"][slug] = files[0] if count == 1 else files
+    if csv_rows:  # for library tools (Soundminer, BaseHead) that import a metadata list
+        import csv
+        cb = io.StringIO()
+        w = csv.writer(cb)
+        w.writerow(["Filename", "CatID", "Category", "SubCategory", "FXName", "Description", "Keywords",
+                    "Designer", "Library", "Duration"])
+        w.writerows(csv_rows)
+        z.writestr(f"{name}/sfx/metadata.csv", cb.getvalue())
     manifest["cues"] = {k: dict(v, file=f"cues/{v['file']}") for k, v in cue_files.items()}
     if opt.get("godot"):
         for tag, t in manifest["tracks"].items():
@@ -1347,6 +1449,172 @@ def export(song_json, options_json):
                 with open(cand, encoding="utf-8") as fh:
                     z.writestr(f"{name}/godot/music/OddPixelMusic.gd", fh.read())
                 break
+    if opt.get("unity") or opt.get("unreal"):
+        _engine_packs(z, name, manifest, opt, song)
     z.writestr(f"{name}/report.json", json.dumps(report, indent=2))
     z.close()
+    return zb.getvalue()
+
+
+def _pack_files(name, manifest):
+    """(path in the zip, path inside a game-engine pack) for every audio file the packs carry."""
+    out = []
+    for tag, t in manifest["tracks"].items():
+        out.append((f"{name}/{tag}.wav", t["full"]))
+        for layer, f in t["layers"].items():
+            out.append((f"{name}/layers/{f.split('/')[-1]}", f))
+    for v in manifest["cues"].values():
+        out.append((f"{name}/{v['file']}", v["file"]))
+    for fs in manifest["sfx"].values():
+        for f in ([fs] if isinstance(fs, str) else fs):
+            out.append((f"{name}/{f}", f))
+    return out
+
+
+def _engine_file(fname):
+    import os, sys
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in ("/engine/" + fname, os.path.join(here, fname), os.path.join(getattr(sys, "_MEIPASS", here), "engine", fname)):
+        if os.path.isfile(cand):
+            with open(cand, encoding="utf-8") as fh:
+                return fh.read()
+    return None
+
+
+def _engine_packs(z, name, manifest, opt, song):
+    """Unity: OddPixelMusic.cs + the audio and a JsonUtility-friendly manifest in Resources/OddPixelMusic.
+    Unreal: the audio + DataTable CSVs, with notes for Quartz (Unreal's sample-accurate music clock)."""
+    import csv
+    files = _pack_files(name, manifest)
+    if opt.get("unity"):
+        base = f"{name}/unity/OddPixelMusic/"
+        res = base + "Resources/OddPixelMusic/"
+        for src, rel in files:
+            z.writestr(res + rel, z.read(src))
+        tracks = []
+        for tag, t in manifest["tracks"].items():
+            lv = t.get("layer_levels", {})
+            tracks.append({"name": tag, "bpm": t["bpm"], "bars": t["bars"], "beatSeconds": t["beat_seconds"],
+                           "barSeconds": t["bar_seconds"], "loopSeconds": t["loop_seconds"], "full": t["full"],
+                           "layers": [{"name": k, "file": f, "level": int(lv.get(k, 0))} for k, f in t["layers"].items()],
+                           "sections": [{"name": str(s_[0]), "bar": int(s_[1])} for s_ in t.get("sections", [])]})
+        um = {"project": manifest.get("project", ""), "sampleRate": manifest.get("sample_rate", SR), "tracks": tracks,
+              "cues": [{"name": k, "file": v["file"], "quantize": v.get("quantize", "beat"),
+                        "leadInSeconds": v.get("lead_in_seconds", 0.0)} for k, v in manifest["cues"].items()],
+              "sfx": [{"name": k, "files": [fs] if isinstance(fs, str) else list(fs)} for k, fs in manifest["sfx"].items()]}
+        z.writestr(res + "oddpixel_music.json", json.dumps(um, indent=2))
+        cs = _engine_file("OddPixelMusic.cs")
+        if cs:
+            z.writestr(base + "OddPixelMusic.cs", cs)
+        z.writestr(base + "README.txt", UNITY_README.format(project=song.get("name", ""),
+                   tracks=", ".join(manifest["tracks"]) or "(none)", sfx=", ".join(manifest["sfx"]) or "(none)"))
+    if opt.get("unreal"):
+        base = f"{name}/unreal/OddPixelMusic/"
+        for src, rel in files:
+            z.writestr(base + rel, z.read(src))
+
+        def table(fname, header, rows):
+            b = io.StringIO()
+            w = csv.writer(b)
+            w.writerow(header)
+            w.writerows(rows)
+            z.writestr(base + "DataTables/" + fname, b.getvalue())
+        import re
+
+        def asset(f):  # where Unreal's import puts it: spaces and punctuation in asset names become "_"
+            d, _, fn = f.rpartition("/")
+            return "/Game/OddPixelMusic/" + (d + "/" if d else "") + re.sub(r"[^A-Za-z0-9_]", "_", fn.rsplit(".", 1)[0])
+        table("Tracks.csv", ["Name", "BPM", "Bars", "BeatSeconds", "BarSeconds", "LoopSeconds", "Full"],
+              [[tag, t["bpm"], t["bars"], t["beat_seconds"], t["bar_seconds"], t["loop_seconds"], asset(t["full"])]
+               for tag, t in manifest["tracks"].items()])
+        table("Layers.csv", ["Name", "Track", "Layer", "Level", "Sound"],
+              [[f"{tag}_{k}", tag, k, int(t.get("layer_levels", {}).get(k, 0)), asset(f)]
+               for tag, t in manifest["tracks"].items() for k, f in t["layers"].items()])
+        table("Sections.csv", ["Name", "Track", "Section", "Bar", "StartSeconds"],
+              [[f"{tag}_{i}", tag, s_[0], int(s_[1]), round(int(s_[1]) * t["bar_seconds"], 6)]
+               for tag, t in manifest["tracks"].items() for i, s_ in enumerate(t.get("sections", []))])
+        table("Cues.csv", ["Name", "Quantize", "LeadInSeconds", "Sound"],
+              [[k, v.get("quantize", "beat"), v.get("lead_in_seconds", 0.0), asset(v["file"])] for k, v in manifest["cues"].items()])
+        table("Sfx.csv", ["Name", "Sound", "Variation"],
+              [[f"{k}_{i + 1}", asset(f), i + 1] for k, fs in manifest["sfx"].items() for i, f in enumerate([fs] if isinstance(fs, str) else fs)])
+        z.writestr(base + "README.txt", UNREAL_README.format(project=song.get("name", "")))
+
+
+UNITY_README = """Odd Pixel Sound Engine: Unity package for "{project}"
+
+1. Copy this OddPixelMusic folder into your project's Assets folder.
+2. That's it. From any script:
+     OddPixelMusic.Instance.Play("track name");
+     OddPixelMusic.Instance.SetIntensity(1f);        // 0 ambient .. 3 full
+     OddPixelMusic.Instance.Sfx("sound name", 0.05f);
+   All functions are listed at the top of OddPixelMusic.cs.
+
+Tracks: {tracks}
+Sound effects: {sfx}
+
+Audio lives in Resources/OddPixelMusic (Unity loads it by name). Loops are set to loop by the script.
+Layers, cues and section jumps start with AudioSource.PlayScheduled, so they land on the exact sample.
+To route the music or sound effects through an Audio Mixer, set Music Group / Sfx Group on the component.
+"""
+
+UNREAL_README = """Odd Pixel Sound Engine: Unreal package for "{project}"
+
+1. Drag this OddPixelMusic folder into the Content Browser's Content folder (Unreal imports the WAV files as
+   Sound Waves under /Game/OddPixelMusic). Loops: open each looping Sound Wave and tick "Looping".
+2. DataTables/*.csv describe everything: tracks (tempo, bars, loop length), their layers and intensity levels,
+   song sections (bar and start time), cues and sound effects (a variation set lists each file).
+   Import a CSV with a matching Structure (fields as in the CSV header; Sound fields as Sound Wave references).
+3. Music in time: use Quartz (Unreal's sample-accurate clock). Create a clock with the track's BPM (4/4), then
+   play loops, layers and cues with "Play Quantized" on an Audio Component (Quantization: Bar or Beat).
+   Layers: start every layer of a track on the same Quartz bar, then fade each with "Adjust Volume".
+   Intensity: a layer is fully on when intensity >= its Level, and fades in over the level below.
+   Sections: play the song with a start time (StartSeconds) on the next bar to jump to a section.
+4. Sound effects: put a variation set's waves in a Random node of a MetaSound or Sound Cue.
+"""
+
+
+def export_as(song_json, options_json, fmt, encoder):
+    """export() with its audio in FLAC, OGG or MP3, for the browser version (the desktop app converts natively).
+    encoder(fmt, planar_int32_bytes, channels, rate, bits, tags) -> bytes: the page's encoders (encoders/encode.js).
+    Same rules as the desktop app: the Godot pack stays WAV unless the format is OGG (Godot can't import FLAC, and
+    MP3 loops get a gap from the encoder's start padding); with OGG the Godot manifest points at the .ogg files."""
+    import re, warnings
+    from scipy.io import wavfile
+    if fmt not in ("flac", "ogg", "mp3"):
+        return export(song_json, options_json)
+    try:
+        from pyodide.ffi import to_js
+    except ImportError:  # outside the browser
+        to_js = None
+    song, opt = _loads(song_json), _loads(options_json)
+    src = zipfile.ZipFile(io.BytesIO(export(song, opt)))
+    zb = io.BytesIO()
+    out = zipfile.ZipFile(zb, "w", zipfile.ZIP_DEFLATED)
+    tags = {"artist": "Odd Pixel", "album": song.get("name", ""), "comment": "Made with Odd Pixel Sound Engine"}
+    for info in src.infolist():
+        data = src.read(info)
+        n = info.filename
+        in_pack = "/godot/" in n or "/unity/" in n  # Godot and Unity take OGG; FLAC and MP3 packs stay WAV
+        if n.endswith(".wav") and "/unreal/" not in n and (fmt == "ogg" or not in_pack):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # the loop-point chunk of loop files
+                rate, x = wavfile.read(io.BytesIO(data))
+            if x.dtype == np.int16:
+                bits, ints = 16, x.astype(np.int32)
+            else:  # float exports: FLAC has no float, and the lossy formats are fed 24-bit
+                bits, ints = 24, np.clip(np.round(np.asarray(x, np.float64) * 8388607), -8388608, 8388607).astype(np.int32)
+            planar = np.ascontiguousarray(ints.T if ints.ndim > 1 else ints[None, :])
+            raw = planar.tobytes()
+            res = encoder(fmt, to_js(raw) if to_js else raw, planar.shape[0], int(rate), bits,
+                          json.dumps(dict(tags, title=n.rsplit("/", 1)[-1][:-4])))
+            data = bytes(res.to_py()) if hasattr(res, "to_py") else bytes(res)
+            n = n[:-4] + "." + fmt
+        elif n.endswith("/metadata.csv"):  # the sound-effect metadata list names the converted files
+            data = re.sub(r"\.wav(?=,)", "." + fmt, data.decode()).encode()
+        elif fmt == "ogg" and n.endswith("oddpixel_music.json"):
+            m = json.loads(re.sub(r'\.wav"', '.ogg"', data.decode()))
+            m["format"] = "ogg"
+            data = json.dumps(m, indent=2).encode()
+        out.writestr(n, data)
+    out.close()
     return zb.getvalue()

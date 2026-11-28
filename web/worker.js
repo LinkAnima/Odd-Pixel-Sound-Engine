@@ -24,9 +24,19 @@ function fromBase64(s) {
   return out;
 }
 const ENGINE_FILES = ["core.py", "instruments.py", "fx.py", "theory.py", "expressive.py", "toolkit.py",
-  "studio.py", "longform.py", "sfxkit.py", "web.py", "OddPixelMusic.gd"];
+  "studio.py", "longform.py", "sfxkit.py", "web.py", "OddPixelMusic.gd", "OddPixelMusic.cs"];
 const ALLOWED = new Set(["catalog", "render", "audition", "suggest", "render_cue", "render_sfx", "export", "clear_cache",
-  "media_put", "media_list"]);
+  "media_put", "media_list", "export_as"]);
+
+// FLAC, OGG and MP3 for exports (the desktop app encodes natively): loaded the first time they're needed
+let encodersLoaded = false;
+async function encoders(fmt) {
+  if (!encodersLoaded) {
+    importScripts(OWN + "encoders/WasmMediaEncoder.min.js", OWN + "encoders/flac.js", OWN + "encoders/encode.js");
+    encodersLoaded = true;
+  }
+  await step("loading the " + fmt.toUpperCase() + " encoder", 60, self.OPSEncoders.load(fmt, OWN + "encoders/"));
+}
 let py = null, web = null, ready = null;
 
 function progress(text, pct) { self.postMessage({ type: "progress", text, pct }); }
@@ -113,7 +123,13 @@ self.onmessage = async (e) => {
     await ready;
     if (!ALLOWED.has(msg.cmd)) throw new Error("unknown command " + msg.cmd);
     const t0 = performance.now();
-    const out = convert(web[msg.cmd](...(msg.args || [])));
+    let res;
+    if (msg.cmd === "export_as") {  // (song, options, format): the export with its audio encoded
+      const [song, options, fmt] = msg.args || [];
+      if (fmt !== "wav") await encoders(fmt);
+      res = web.export_as(song, options, fmt, self.OPSEncoders ? self.OPSEncoders.encode : null);
+    } else res = web[msg.cmd](...(msg.args || []));
+    const out = convert(res);
     if (out.kind === "audio") out.stats.render_ms = Math.round(performance.now() - t0);
     const transfer = out.transfer || []; delete out.transfer;
     self.postMessage(Object.assign({ id: msg.id, ok: true }, out), transfer);

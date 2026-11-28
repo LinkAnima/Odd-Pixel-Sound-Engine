@@ -1,0 +1,462 @@
+// OddPixelMusic.cs — adaptive music and sound effects for packs exported by the Odd Pixel Sound Engine (Unity).
+//
+// Setup: copy the exported "OddPixelMusic" folder into your project's Assets folder. That's all: the first call to
+// OddPixelMusic.Instance creates the player (it lives across scenes). Or add this component to a GameObject yourself
+// to set its options in the Inspector. Works with Unity 2019.4 and newer.
+//
+//   OddPixelMusic.Instance.Play("my_track");                    // start, or crossfade on the next bar
+//   OddPixelMusic.Instance.PlayWithIntro("my_track", "riser");  // a cue first, the track starts as it ends
+//   OddPixelMusic.Instance.SetIntensity(1f);                    // 0 ambient .. 3 full (fades layers in/out)
+//   OddPixelMusic.Instance.GoToSection("Boss");                 // song tracks: jump to a section on the next bar
+//   OddPixelMusic.Instance.LoopSection("Combat");               // repeat a section until ReleaseSection()
+//   OddPixelMusic.Instance.Cue("my_cue");                       // a project cue, on the next beat or bar
+//   OddPixelMusic.Instance.Sfx("laser_shot", 0.05f);            // a sound effect (a random one of its variations)
+//   OddPixelMusic.Instance.Muffle(0.8f);                        // low-pass the music (pause menu, underwater)
+//   OddPixelMusic.Instance.Duck(-8f, 1.5f);                     // dip the music for 1.5 s (announcer line)
+//   OddPixelMusic.Instance.Beat += i => { /* pulse the HUD */ };
+//
+// Everything that has to land on the beat (layers, cues, section jumps) is started with AudioSource.PlayScheduled,
+// so it starts on the exact sample.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using UnityEngine;
+
+public class OddPixelMusic : MonoBehaviour
+{
+    [Serializable] public class Layer { public string name; public string file; public int level; }
+    [Serializable] public class Section { public string name; public int bar; }
+    [Serializable] public class Track
+    {
+        public string name; public float bpm; public int bars; public double beatSeconds; public double barSeconds;
+        public double loopSeconds; public string full; public Layer[] layers; public Section[] sections;
+    }
+    [Serializable] public class CueInfo { public string name; public string file; public string quantize; public double leadInSeconds; }
+    [Serializable] public class SfxInfo { public string name; public string[] files; }
+    [Serializable] public class Manifest { public string project; public int sampleRate; public Track[] tracks; public CueInfo[] cues; public SfxInfo[] sfx; }
+
+    [Tooltip("Folder inside a Resources folder that holds oddpixel_music.json and the audio")]
+    public string resourcesFolder = "OddPixelMusic";
+    public float layerFadeTime = 0.8f;
+    public float crossfadeTime = 1.2f;
+    [Range(0f, 1f)] public float musicVolume = 1f;
+    [Range(0f, 1f)] public float sfxVolume = 1f;
+    public UnityEngine.Audio.AudioMixerGroup musicGroup;
+    public UnityEngine.Audio.AudioMixerGroup sfxGroup;
+
+    public event Action<int> Beat;
+    public event Action<int> Bar;
+    public event Action<string> SectionChanged;
+    public event Action<string> TrackChanged;
+
+    public Manifest manifest;
+    public string CurrentTrack { get { return current != null ? current.track.name : ""; } }
+    public string CurrentSection { get { return lastSection; } }
+    public float Intensity { get { return intensity; } }
+
+    static OddPixelMusic instance;
+    public static OddPixelMusic Instance
+    {
+        get
+        {
+            if (instance == null)
+            {
+#if UNITY_2023_1_OR_NEWER
+                instance = FindFirstObjectByType<OddPixelMusic>();
+#else
+                instance = FindObjectOfType<OddPixelMusic>();
+#endif
+                if (instance == null) instance = new GameObject("OddPixelMusic").AddComponent<OddPixelMusic>();
+            }
+            return instance;
+        }
+    }
+
+    class Deck
+    {
+        public Track track;
+        public readonly List<AudioSource> sources = new List<AudioSource>();
+        public readonly List<float> layerLevel = new List<float>();
+        public double startDsp;     // when it starts playing
+        public double startOffset;  // ...from this many seconds into the file
+        public float gain = 1f;
+        public double endDsp = -1;  // scheduled to stop (a section jump replaced it)
+    }
+
+    Deck current, next;                 // next: scheduled by a section jump, takes over at its start time
+    readonly List<Deck> fading = new List<Deck>();
+    float intensity = 3f, duckGain = 1f, cutoff = 22000f;
+    double trackStartDsp;               // beats count from here: continuous across section jumps
+    int lastBeat = -1;
+    string lastSection = "";
+    int holdStart = -1, holdEnd = -1;
+    readonly Dictionary<string, int> lastSfx = new Dictionary<string, int>();
+    readonly Dictionary<string, AudioClip> clips = new Dictionary<string, AudioClip>();
+
+    void Awake()
+    {
+        if (instance != null && instance != this) { Destroy(gameObject); return; }
+        instance = this;
+        DontDestroyOnLoad(gameObject);
+        var text = Resources.Load<TextAsset>(resourcesFolder + "/oddpixel_music");
+        if (text == null) { Debug.LogError("OddPixelMusic: no Resources/" + resourcesFolder + "/oddpixel_music.json"); return; }
+        manifest = JsonUtility.FromJson<Manifest>(text.text);
+    }
+
+    // ------------------------------------------------------------------ loading
+
+    AudioClip Clip(string file)
+    {
+        AudioClip c;
+        if (clips.TryGetValue(file, out c) && c != null) return c;
+        var dot = file.LastIndexOf('.');
+        c = Resources.Load<AudioClip>(resourcesFolder + "/" + (dot > 0 ? file.Substring(0, dot) : file));
+        if (c == null) Debug.LogWarning("OddPixelMusic: missing audio " + file);
+        else if (c.loadState == AudioDataLoadState.Unloaded) c.LoadAudioData();
+        clips[file] = c;
+        return c;
+    }
+
+    public Track TrackInfo(string name)
+    {
+        if (manifest == null || manifest.tracks == null) return null;
+        foreach (var t in manifest.tracks) if (t.name == name) return t;
+        return null;
+    }
+
+    public string[] TrackNames()
+    {
+        var n = new List<string>();
+        if (manifest != null && manifest.tracks != null) foreach (var t in manifest.tracks) n.Add(t.name);
+        return n.ToArray();
+    }
+
+    AudioSource NewSource(string label, bool music)
+    {
+        var go = new GameObject(label);
+        go.transform.SetParent(transform, false);
+        var s = go.AddComponent<AudioSource>();
+        s.playOnAwake = false;
+        s.spatialBlend = 0f;
+        s.outputAudioMixerGroup = music ? musicGroup : sfxGroup;
+        if (music) go.AddComponent<AudioLowPassFilter>().cutoffFrequency = cutoff;
+        return s;
+    }
+
+    Deck BuildDeck(Track t, double offsetSeconds, double startDsp, float gain)
+    {
+        var d = new Deck { track = t, startDsp = startDsp, startOffset = offsetSeconds, gain = gain };
+        bool layered = t.layers != null && t.layers.Length > 0;
+        int n = layered ? t.layers.Length : 1;
+        for (int i = 0; i < n; i++)
+        {
+            var clip = Clip(layered ? t.layers[i].file : t.full);
+            if (clip == null) continue;
+            var s = NewSource(t.name + (layered ? " " + t.layers[i].name : ""), true);
+            s.clip = clip;
+            s.loop = true;
+            s.timeSamples = Mathf.Clamp((int)(offsetSeconds * clip.frequency), 0, clip.samples - 1);
+            float lv = layered ? LayerTarget(t.layers[i]) : 1f;
+            s.volume = 0f;
+            s.PlayScheduled(startDsp);
+            d.sources.Add(s);
+            d.layerLevel.Add(lv);
+        }
+        return d;
+    }
+
+    float LayerTarget(Layer l) { return Mathf.Clamp01(intensity - l.level + 1f); }
+
+    // ------------------------------------------------------------------ playback
+
+    public void Play(string trackName, bool quantizeToBar = true)
+    {
+        var t = TrackInfo(trackName);
+        if (t == null) { Debug.LogWarning("OddPixelMusic: unknown track " + trackName); return; }
+        double now = AudioSettings.dspTime;
+        double start = current != null && quantizeToBar ? NextBoundary(4) : now + 0.1;
+        StartTrack(t, start);
+    }
+
+    public void PlayWithIntro(string trackName, string cueName)
+    {
+        var t = TrackInfo(trackName);
+        var c = FindCue(cueName);
+        if (t == null) { Debug.LogWarning("OddPixelMusic: unknown track " + trackName); return; }
+        double start = AudioSettings.dspTime + 0.1;
+        if (c != null && PlayOneShotAt(c.file, start, 1f, 1f, false) != null) start += c.leadInSeconds;
+        StartTrack(t, start);
+    }
+
+    void StartTrack(Track t, double start)
+    {
+        bool crossfade = current != null;
+        if (current != null) { FadeOut(current, start); current = null; }
+        if (next != null) { StopDeck(next); next = null; }
+        current = BuildDeck(t, 0, start, crossfade ? 0f : 1f);
+        if (crossfade) StartCoroutine(FadeGain(current, start, 1f, crossfadeTime));
+        trackStartDsp = start;
+        lastBeat = -1; lastSection = ""; holdStart = holdEnd = -1;
+        if (TrackChanged != null) TrackChanged(t.name);
+    }
+
+    public void Stop(float fade = 1f)
+    {
+        if (next != null) { StopDeck(next); next = null; }
+        if (current != null) { FadeOut(current, AudioSettings.dspTime, fade); current = null; }
+    }
+
+    void FadeOut(Deck d, double fromDsp, float time = -1f)
+    {
+        fading.Add(d);
+        StartCoroutine(FadeGain(d, fromDsp, 0f, time < 0f ? crossfadeTime : time, true));
+    }
+
+    IEnumerator FadeGain(Deck d, double fromDsp, float to, float time, bool stopAfter = false)
+    {
+        while (AudioSettings.dspTime < fromDsp) yield return null;
+        float from = d.gain, t = 0f;
+        while (t < time) { t += Time.unscaledDeltaTime; d.gain = Mathf.Lerp(from, to, Mathf.Clamp01(t / Mathf.Max(time, 0.0001f))); yield return null; }
+        d.gain = to;
+        if (stopAfter) { StopDeck(d); fading.Remove(d); }
+    }
+
+    void StopDeck(Deck d)
+    {
+        foreach (var s in d.sources) if (s != null) { s.Stop(); Destroy(s.gameObject); }
+        d.sources.Clear();
+    }
+
+    public void SetIntensity(float level) { intensity = Mathf.Clamp(level, 0f, 3f); }
+
+    public void Muffle(float amount, float time = 0.4f) { StartCoroutine(MuffleTo(Mathf.Lerp(22000f, 500f, Mathf.Sqrt(Mathf.Clamp01(amount))), time)); }
+
+    IEnumerator MuffleTo(float target, float time)
+    {
+        float from = cutoff, t = 0f;
+        while (t < time) { t += Time.unscaledDeltaTime; cutoff = Mathf.Lerp(from, target, Mathf.Clamp01(t / time)); yield return null; }
+        cutoff = target;
+    }
+
+    public void Duck(float db, float hold, float release = 0.6f) { StartCoroutine(DuckRoutine(Mathf.Pow(10f, db / 20f), hold, release)); }
+
+    IEnumerator DuckRoutine(float to, float hold, float release)
+    {
+        float from = duckGain, t = 0f;
+        while (t < 0.15f) { t += Time.unscaledDeltaTime; duckGain = Mathf.Lerp(from, to, t / 0.15f); yield return null; }
+        duckGain = to;
+        yield return new WaitForSecondsRealtime(hold);
+        t = 0f;
+        while (t < release) { t += Time.unscaledDeltaTime; duckGain = Mathf.Lerp(to, 1f, t / release); yield return null; }
+        duckGain = 1f;
+    }
+
+    // ------------------------------------------------------------------ timing
+
+    double Position(Deck d, double dsp)
+    {
+        double t = d.startOffset + (dsp - d.startDsp);
+        return t < 0 ? 0 : t % d.track.loopSeconds;
+    }
+
+    /// Playback position in seconds inside the playing track.
+    public double PositionSeconds() { return current != null ? Position(current, AudioSettings.dspTime) : 0; }
+
+    /// The audio clock time of the next beat (beats = 1) or bar (beats = 4), at least 50 ms ahead.
+    public double NextBoundary(int beats)
+    {
+        double now = AudioSettings.dspTime;
+        if (current == null) return now + 0.05;
+        double unit = current.track.beatSeconds * beats;
+        double since = (now - trackStartDsp) % unit;
+        if (now < trackStartDsp) return trackStartDsp;
+        double t = now + (unit - since);
+        return t - now < 0.05 ? t + unit : t;
+    }
+
+    void Update()
+    {
+        double now = AudioSettings.dspTime;
+        if (next != null && now >= next.startDsp)
+        {   // a section jump just happened: the scheduled deck is the one playing now
+            var old = current; current = next; next = null;
+            if (old != null) StopDeck(old);
+        }
+        float music = musicVolume * duckGain;
+        foreach (var d in fading) ApplyVolumes(d, music);
+        if (current == null) return;
+        ApplyVolumes(current, music);
+        if (next != null) ApplyVolumes(next, music);
+
+        // beats and bars, and the section the music is in
+        var t = current.track;
+        if (now >= trackStartDsp)
+        {
+            int b = (int)Math.Floor((now - trackStartDsp) / t.beatSeconds);
+            if (b != lastBeat)
+            {
+                lastBeat = b;
+                if (Beat != null) Beat(b);
+                if (b % 4 == 0)
+                {
+                    if (Bar != null) Bar(b / 4);
+                    string sec = SectionAt((int)Math.Floor(Position(current, now) / t.barSeconds));
+                    if (sec != lastSection) { lastSection = sec; if (SectionChanged != null) SectionChanged(sec); }
+                }
+            }
+        }
+
+        // a held section: schedule the jump back to its start a little before it ends
+        if (holdStart >= 0 && next == null)
+        {
+            double pos = Position(current, now);
+            int bar = (int)Math.Floor(pos / t.barSeconds);
+            double endAt = bar >= holdStart && bar < holdEnd ? now + (holdEnd * t.barSeconds - pos) : NextBoundary(4);
+            if (endAt - now < 0.5) ScheduleJump(holdStart, endAt);
+        }
+    }
+
+    void ApplyVolumes(Deck d, float music)
+    {
+        bool layered = d.track.layers != null && d.track.layers.Length > 0;
+        float step = Time.unscaledDeltaTime / Mathf.Max(layerFadeTime, 0.0001f);
+        for (int i = 0; i < d.sources.Count; i++)
+        {
+            var s = d.sources[i];
+            if (s == null) continue;
+            if (layered && i < d.track.layers.Length) d.layerLevel[i] = Mathf.MoveTowards(d.layerLevel[i], LayerTarget(d.track.layers[i]), step);
+            s.volume = music * d.gain * d.layerLevel[i];
+            var lp = s.GetComponent<AudioLowPassFilter>();
+            if (lp != null) lp.cutoffFrequency = cutoff;
+        }
+    }
+
+    // ------------------------------------------------------------------ song sections (horizontal re-sequencing)
+
+    public string[] Sections()
+    {
+        var n = new List<string>();
+        if (current != null && current.track.sections != null) foreach (var s in current.track.sections) n.Add(s.name);
+        return n.ToArray();
+    }
+
+    /// Jump to a section of the playing song track: on the next bar, or when the current section ends.
+    public void GoToSection(string sectionName, bool atSectionEnd = false)
+    {
+        int start = SectionStart(sectionName);
+        if (current == null || start < 0) { Debug.LogWarning("OddPixelMusic: no section " + sectionName); return; }
+        if (holdStart >= 0 && start != holdStart) ReleaseSection();
+        var t = current.track;
+        double now = AudioSettings.dspTime, at = NextBoundary(4);
+        if (atSectionEnd)
+        {
+            double pos = Position(current, now);
+            int end = SectionEnd((int)Math.Floor(pos / t.barSeconds));
+            at = now + (end * t.barSeconds - pos);
+            if (at - now < 0.05) at += t.barSeconds;
+        }
+        ScheduleJump(start, at);
+    }
+
+    public void NextSection(bool atSectionEnd = false)
+    {
+        var names = Sections();
+        if (names.Length == 0) return;
+        int i = Array.IndexOf(names, lastSection);
+        GoToSection(names[(i + 1) % names.Length], atSectionEnd);
+    }
+
+    /// Repeat a section (the current one if no name) until ReleaseSection(): boss phases, menus, waiting.
+    public void LoopSection(string sectionName = null)
+    {
+        int start = SectionStart(string.IsNullOrEmpty(sectionName) ? lastSection : sectionName);
+        if (start < 0) return;
+        holdStart = start;
+        holdEnd = SectionEnd(start);
+    }
+
+    public void ReleaseSection() { holdStart = holdEnd = -1; }
+
+    void ScheduleJump(int toBar, double at)
+    {
+        if (current == null) return;
+        if (next != null) StopDeck(next);
+        var t = current.track;
+        next = BuildDeck(t, toBar * t.barSeconds, at, current.gain);
+        for (int i = 0; i < next.layerLevel.Count && i < current.layerLevel.Count; i++) next.layerLevel[i] = current.layerLevel[i];
+        foreach (var s in current.sources) if (s != null) s.SetScheduledEndTime(at);
+        current.endDsp = at;
+    }
+
+    int SectionStart(string name)
+    {
+        if (current == null || current.track.sections == null) return -1;
+        foreach (var s in current.track.sections) if (s.name == name) return s.bar;
+        return -1;
+    }
+
+    int SectionEnd(int barInTrack)
+    {
+        int end = current.track.bars;
+        if (current.track.sections != null) foreach (var s in current.track.sections) if (s.bar > barInTrack) end = Math.Min(end, s.bar);
+        return end;
+    }
+
+    string SectionAt(int bar)
+    {
+        string name = "";
+        if (current != null && current.track.sections != null) foreach (var s in current.track.sections) if (s.bar <= bar) name = s.name;
+        return name;
+    }
+
+    // ------------------------------------------------------------------ cues and sound effects
+
+    CueInfo FindCue(string name)
+    {
+        if (manifest == null || manifest.cues == null) return null;
+        foreach (var c in manifest.cues) if (c.name == name) return c;
+        return null;
+    }
+
+    /// A project cue, on the next beat or bar (as set in the Cues tab).
+    public void Cue(string cueName, float volumeDb = 0f)
+    {
+        var c = FindCue(cueName);
+        if (c == null) { Debug.LogWarning("OddPixelMusic: no cue " + cueName); return; }
+        double at = c.quantize == "none" ? AudioSettings.dspTime + 0.05 : NextBoundary(c.quantize == "bar" ? 4 : 1);
+        PlayOneShotAt(c.file, at, musicVolume * Mathf.Pow(10f, volumeDb / 20f), 1f, false);
+    }
+
+    /// A sound effect; a variation set plays a random one of its files, never the same one twice in a row.
+    public AudioSource Sfx(string sfxName, float pitchVariation = 0f, float volumeDb = 0f)
+    {
+        SfxInfo info = null;
+        if (manifest != null && manifest.sfx != null) foreach (var s in manifest.sfx) if (s.name == sfxName) info = s;
+        if (info == null || info.files == null || info.files.Length == 0) { Debug.LogWarning("OddPixelMusic: no sound effect " + sfxName); return null; }
+        int i = UnityEngine.Random.Range(0, info.files.Length), last;
+        if (info.files.Length > 1 && lastSfx.TryGetValue(sfxName, out last) && i == last) i = (i + 1 + UnityEngine.Random.Range(0, info.files.Length - 1)) % info.files.Length;
+        lastSfx[sfxName] = i;
+        float pitch = pitchVariation > 0f ? 1f + UnityEngine.Random.Range(-pitchVariation, pitchVariation) : 1f;
+        return PlayOneShotAt(info.files[i], AudioSettings.dspTime, sfxVolume * Mathf.Pow(10f, volumeDb / 20f), pitch, true);
+    }
+
+    public string[] SfxNames()
+    {
+        var n = new List<string>();
+        if (manifest != null && manifest.sfx != null) foreach (var s in manifest.sfx) n.Add(s.name);
+        return n.ToArray();
+    }
+
+    AudioSource PlayOneShotAt(string file, double at, float volume, float pitch, bool isSfx)
+    {
+        var clip = Clip(file);
+        if (clip == null) return null;
+        var s = NewSource(isSfx ? "sfx " + file : "cue " + file, !isSfx);
+        s.clip = clip;
+        s.volume = volume;
+        s.pitch = pitch;
+        if (at <= AudioSettings.dspTime) s.Play(); else s.PlayScheduled(at);
+        Destroy(s.gameObject, (float)(at - AudioSettings.dspTime) + clip.length / Mathf.Max(pitch, 0.01f) + 0.5f);
+        return s;
+    }
+}

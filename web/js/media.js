@@ -61,6 +61,38 @@
     return mid;
   };
 
+  // ---------------------------------------------------------------- project files that carry their recordings
+  const toB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); return btoa(s); };
+  const fromB64 = (b64) => { const s = atob(b64), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; };
+  const usedMedia = (song) => { const m = new Map(); for (const s of song.sfx || []) for (const l of s.layers || []) if (l.type === "sample" && l.media) m.set(l.media, l.media_name || "recording"); return m; };
+
+  // { id: { name, wav: base64 } } for the recordings a project uses (browser; the desktop server packs its own)
+  A.packMedia = async (song) => {
+    const out = {};
+    for (const [mid, name] of usedMedia(song)) {
+      const buf = await idbGet(song.id + "/" + mid).catch(() => null);
+      if (!buf) throw new Error("The recording “" + name + "” isn't stored in this browser, so it can't go in the project file.");
+      out[mid] = { name, wav: toB64(new Uint8Array(buf)) };
+    }
+    return out;
+  };
+
+  // after importing a project file: store its recordings for this project
+  A.unpackMedia = async (song, media) => {
+    let n = 0;
+    for (const [mid, m] of Object.entries(media || {})) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(mid) || !m || typeof m.wav !== "string") continue;
+      const bytes = fromB64(m.wav);
+      if (A.DESK) {
+        const r = await fetch("api/media?project=" + encodeURIComponent(song.id) + "&id=" + encodeURIComponent(mid),
+          { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: bytes });
+        if (!r.ok) throw new Error("couldn't save the recording “" + (m.name || mid) + "”");
+      } else await idbPut(song.id + "/" + mid, bytes.buffer);
+      n++;
+    }
+    return n;
+  };
+
   // Before the engine renders sound effects: make sure it has every recording they use.
   // (The desktop engine loads them from the project folder itself.)
   A.ensureMedia = async (song) => {

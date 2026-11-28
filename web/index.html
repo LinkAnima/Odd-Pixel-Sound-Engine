@@ -47,6 +47,24 @@ header.top{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px;padding:
 #keyMode{width:132px}
 .chip{font-family:"JetBrains Mono",monospace;font-size:12px;letter-spacing:.06em;color:var(--muted);border:1px solid var(--line);padding:6px 8px;background:none;min-height:32px}
 .chip.on{color:var(--ink);border-color:var(--ink)}
+.meters{position:fixed;right:16px;bottom:16px;z-index:30;width:min(560px,calc(100vw - 32px));background:var(--surface);border:1px solid var(--grid);border-radius:14px;padding:12px 14px;display:none;flex-direction:column;gap:10px;box-shadow:0 12px 40px rgba(0,0,0,.45)}
+.meters.on{display:flex}
+.mt-head{display:flex;align-items:center;gap:8px}
+.mt-body{display:flex;gap:12px;height:150px}
+#mtSpec{flex:1;min-width:0;height:100%;display:block}
+.mt-peaks{display:flex;gap:6px}
+.mt-ch{display:flex;flex-direction:column;align-items:center;gap:4px;width:14px}
+.mt-ch small{font:10px "JetBrains Mono",monospace;color:var(--dim)}
+.mt-track{position:relative;flex:1;width:10px;background:var(--raise);border-radius:2px;overflow:hidden}
+.mt-track b{position:absolute;left:0;right:0;bottom:0;height:0}
+.mt-track em{position:absolute;left:0;right:0;height:2px;background:var(--muted);bottom:0}
+.mt-clip{display:block;width:10px;height:6px;border-radius:2px;background:var(--raise)}
+.mt-clip.on{background:var(--signal)}
+.mt-nums{display:flex;gap:18px;flex-wrap:wrap}
+.mt-nums div{display:flex;flex-direction:column;gap:2px}
+.mt-nums b{font:500 18px "JetBrains Mono",monospace}
+.mt-nums b small,.mt-nums>div>small{font:11px "JetBrains Mono",monospace;color:var(--muted)}
+@media(max-width:600px){.meters{right:8px;left:8px;bottom:8px;width:auto}.mt-body{height:110px}}
 .transport{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:auto}
 .playgrp{display:flex;align-items:center;gap:8px}
 .status{font-family:"JetBrains Mono",monospace;font-size:12px;letter-spacing:.06em;color:var(--muted);display:flex;align-items:center;gap:8px;min-height:44px;max-width:300px}
@@ -258,6 +276,7 @@ body.guided{padding-bottom:84px}
     <button class="btn ghost icon" id="redoBtn" aria-label="Redo" title="Redo (Ctrl+Shift+Z)"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M12 3 L16 7 L12 11 M16 7 H7 a4.5 4.5 0 0 0 0 9 H10" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
     <button class="btn ghost icon" id="histBtn" aria-label="Version history" title="Version history"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 5 V9 L12 11" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
     <button class="chip" id="midiBtn" aria-pressed="false">MIDI</button>
+    <button class="chip" id="metersBtn" aria-pressed="false" title="Spectrum, peak and loudness meters">METERS</button>
   </div>
   <div class="progress" id="progress" aria-hidden="true"><i></i></div>
 </header>
@@ -322,7 +341,7 @@ body.guided{padding-bottom:84px}
         <button class="btn dash" data-menu="addPartPop" aria-haspopup="true">+ Add part</button>
         <div class="pop" id="addPartPop">
           <button data-add="drums">Drums</button><button data-add="notes">Instrument</button>
-          <button data-add="line">Bass line</button><button data-add="break">Breakbeat</button><button data-add="midi">Import MIDI file…</button>
+          <button data-add="line">Bass line</button><button data-add="break">Breakbeat</button><button data-add="midi">Import MIDI file…</button><button data-add="preset">From your presets…</button>
         </div>
       </div>
       <input type="file" id="midiFile" accept=".mid,.midi,audio/midi" style="display:none">
@@ -394,6 +413,9 @@ body.guided{padding-bottom:84px}
         <label class="lab col">Bit depth<select id="o-bits"><option value="16">16-bit</option><option value="float">32-bit float</option></select></label>
         <label class="lab col">Sample rate<select id="o-rate"><option value="44100">44.1 kHz</option><option value="48000">48 kHz (games, video)</option></select></label>
         <label class="lab col">Sound effects<select id="o-sfxch"><option value="stereo">Stereo</option><option value="mono">Mono (for 3D sound)</option></select></label>
+        <label class="lab col">Sound effect names<select id="o-ucs"><option value="simple">Simple (sfx_name)</option><option value="ucs">UCS (for sound libraries)</option></select></label>
+        <label class="lab col">Creator ID<input type="text" id="o-creator" maxlength="12" placeholder="Your initials" style="width:120px"></label>
+        <label class="lab col">Library name<input type="text" id="o-library" maxlength="40" placeholder="The project's name" style="width:200px"></label>
         <label class="lab col">Loudness<select id="o-lufs"><option value="-16">−16 LUFS (games)</option><option value="-14">−14 LUFS (streaming)</option><option value="-18">−18 LUFS (quiet)</option></select></label>
         <label class="lab col">Mastering<select id="o-master"><option value="game">Game (dynamic)</option><option value="album">Album (glued)</option><option value="gentle">Gentle</option><option value="off">Off</option></select></label>
       </div>
@@ -415,11 +437,28 @@ body.guided{padding-bottom:84px}
   <div class="dlg"><div class="mh"><h2 id="modalTitle"></h2><button class="x" id="modalClose" aria-label="Close">✕</button></div><div class="mb" id="modalBody"></div><div class="mf" id="modalFoot"></div></div>
 </div>
 <div class="toast" id="toast" role="status"></div>
+<section class="meters" id="meters" aria-label="Meters">
+  <div class="mt-head"><span class="lab">Meters</span><span style="flex:1"></span><button class="chip" id="mtReset" title="Clear the peak hold and clip lights">RESET</button><button class="x" id="mtClose" aria-label="Close meters">✕</button></div>
+  <div class="mt-body">
+    <canvas id="mtSpec" aria-label="Spectrum analyser"></canvas>
+    <div class="mt-peaks" aria-label="Peak meters, left and right">
+      <div class="mt-ch"><i class="mt-clip" id="mtClip0" title="Clipped"></i><div class="mt-track"><b id="mtBar0"></b><em id="mtHold0"></em></div><small>L</small></div>
+      <div class="mt-ch"><i class="mt-clip" id="mtClip1" title="Clipped"></i><div class="mt-track"><b id="mtBar1"></b><em id="mtHold1"></em></div><small>R</small></div>
+    </div>
+  </div>
+  <div class="mt-nums">
+    <div><span class="lab">Momentary</span><b><span id="mtMom">–∞</span> <small>LUFS</small></b></div>
+    <div><span class="lab">Short-term</span><b><span id="mtSt">–∞</span> <small>LUFS</small></b><small id="mtTarget"></small></div>
+    <div><span class="lab">Peak</span><b><span id="mtPeak">–∞</span> <small>dBFS</small></b></div>
+  </div>
+</section>
 
 <script src="js/util.js"></script>
 <script src="js/engine.js"></script>
 <script src="js/audio.js"></script>
 <script src="js/media.js"></script>
+<script src="js/presets.js"></script>
+<script src="js/meters.js"></script>
 <script src="js/state.js"></script>
 <script src="js/lane.js"></script>
 <script src="js/midi.js"></script>

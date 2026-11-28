@@ -187,7 +187,7 @@
       '" aria-label="Amount"><button class="x" data-fxdel="' + i + '" aria-label="Remove effect">✕</button></div>').join("") +
       (A.cat ? '<select id="fxAdd" aria-label="Add effect"><option value="">+ Add effect</option>' + A.cat.fx.map((f) => "<option value=" + f.id + ">" + esc(f.label) + "</option>").join("") + "</select>" : "") + "</div>";
     if (!A.cue()) h += '<label class="ig"><span class="lab">Game layer</span><select id="layerSel">' + ["harmony", "bass", "rhythm", "lead", "fx"].map((l) => "<option" + ((p.layer || "harmony") === l ? " selected" : "") + ">" + l + "</option>").join("") + "</select></label>";
-    h += '<button class="btn ghost" id="delPart">Delete part</button>';
+    h += '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost" id="savePartPreset" title="Keep this instrument to reuse in any project">Save as preset</button><button class="btn ghost" id="delPart">Delete part</button></div>';
     $("#insp").innerHTML = h;
   }
   function renderStats() {
@@ -420,7 +420,7 @@
       if (ms) { e.stopPropagation(); const id = ms.dataset.mute || ms.dataset.solo; A.edit(() => { const q = A.ctxParts().find((x) => x.id === id); if (ms.dataset.mute) q.mute = !q.mute; else q.solo = !q.solo; }); A.renderStudio(); return; }
       const pt = t.closest("[data-part]"); if (pt) { A.ui.part = pt.dataset.part; A.ui.page = 0; A.ui.sel.clear(); A.renderStudio(); return; }
       if (t.closest("[data-menu]")) return;
-      const ad = t.closest("[data-add]"); if (ad) { $("#addPartPop").classList.remove("on"); if (ad.dataset.add === "midi") $("#midiFile").click(); else addPart(ad.dataset.add); return; }
+      const ad = t.closest("[data-add]"); if (ad) { $("#addPartPop").classList.remove("on"); if (ad.dataset.add === "midi") $("#midiFile").click(); else if (ad.dataset.add === "preset") { const np = await A.usePartPreset(); if (np) { A.ui.part = np.id; A.ui.page = 0; A.renderStudio(); } } else addPart(ad.dataset.add); return; }
       const id_ = t.closest("[data-idea]"); if (id_) { $("#ideaPop").classList.remove("on"); idea(id_.dataset.idea); return; }
       const pg = t.closest("[data-page]"); const p = A.part();
       if (pg && p) { A.ui.page = (A.ui.page + +pg.dataset.page + pages(p)) % pages(p); A.renderStudio(); return; }
@@ -445,6 +445,7 @@
       const fd = t.closest("[data-fxdel]"); if (fd) { A.edit(() => { p.fx.splice(+fd.dataset.fxdel, 1); }); A.renderStudio(); return; }
       const adl = t.closest("[data-autodel]"); if (adl) { A.edit(() => { p.auto.splice(+adl.dataset.autodel, 1); }); A.renderStudio(); return; }
       if (t.closest("[data-playcue]")) { A.playContext(); return; }
+      if (t.closest("#savePartPreset")) { A.savePartPreset(p); return; }
       if (t.closest("#delPart")) { if (await A.confirm("Delete part", "Delete “" + p.name + "”? You can undo this.", "Delete")) { A.edit(() => { const arr = A.ctxParts(); arr.splice(arr.indexOf(p), 1); }); A.ui.part = null; A.renderStudio(); } return; }
     });
     root.addEventListener("keydown", (e) => { const pt = e.target.closest("[data-part]"); if (pt && (e.key === "Enter" || e.key === " ") && e.target === pt) { e.preventDefault(); pt.click(); } });
