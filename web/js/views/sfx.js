@@ -2,6 +2,7 @@
 (() => {
   const A = App, $ = A.$, esc = A.esc;
   let selId = null; const bufs = {};
+  const SET_KEYS = ["set", "pitch_range", "vol_range"]; // export settings: changing them doesn't change the sound above
   const L = (type, extra) => Object.assign({ type, params: {}, start: 0, gain: 0.8, pitch: 0 }, extra || {});
   const RECIPES = {
     empty: ["Empty", () => []],
@@ -14,7 +15,11 @@
     ui: ["UI click", () => [L("tone", { voice: "mallet", gain: 0.6, params: { midi: 84, length: 0.06 } })]],
   };
   const sx = () => A.song.sfx.find((s) => s.id === selId) || null;
-  const sig = (s) => JSON.stringify([s, A.song.seed, A.song.key.root]);
+  const setSize = (s) => Math.max(1, Math.min(16, Math.round(+s.set || 1)));
+  let lastVar = 0;
+  // what the sound above depends on: the variation-set settings only shape the other export files
+  const sig = (s) => JSON.stringify([s, A.song.seed, A.song.key.root], (k, v) => (SET_KEYS.includes(k) ? undefined : v));
+  const sigVar = (s) => JSON.stringify([s, A.song.seed, A.song.key.root]); // the other files also depend on the ranges
 
   A.renderSfx = () => {
     const root = $("#v-sfx"); if (!A.song || !root.classList.contains("on")) return;
@@ -33,17 +38,47 @@
       const spec = (cat.find((c) => c.id === l.type) || { params: {} }).params;
       let c = '<div class="card" style="padding:16px;gap:10px"><div style="display:flex;gap:8px;align-items:center"><select data-ltype="' + i + '" aria-label="Layer type" style="flex:1">' +
         cat.map((c2) => "<option value=" + c2.id + (c2.id === l.type ? " selected" : "") + ">" + esc(c2.label) + "</option>").join("") + '</select><button class="x" data-ldel="' + i + '" aria-label="Remove layer">✕</button></div>';
+      if (l.type === "sample") c += '<div style="display:flex;gap:8px;align-items:center;justify-content:space-between"><small style="color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
+        (l.media ? esc(l.media_name || "Recording") + (l.media_seconds ? " · " + (+l.media_seconds).toFixed(1) + " s" : "") : "No file yet") +
+        '</small><button class="btn ghost" data-lrep="' + i + '" style="flex:none">' + (l.media ? "Replace…" : "Choose file…") + "</button></div>";
       if (l.type === "drum" && A.cat) c += '<select data-lsound="' + i + '" aria-label="Drum sound">' + A.cat.drums.map((d) => "<option value=" + d.id + (d.id === (l.sound || "kick") ? " selected" : "") + ">" + esc(d.label) + "</option>").join("") + "</select>";
       if (l.type === "tone" && A.cat) c += '<select data-lvoice="' + i + '" aria-label="Instrument">' + A.cat.voices.map((v) => "<option value=" + v.id + (v.id === (l.voice || "pluck") ? " selected" : "") + ">" + esc(v.label) + "</option>").join("") + "</select>";
-      c += Object.entries(spec).map(([k, p]) => sl(p.label + (k === "midi" ? "" : ""), "p:" + k, i, (l.params || {})[k] ?? p.default, p.min, p.max, p.step, k === "midi" ? (v) => A.nn(+v) : null)).join("");
+      c += Object.entries(spec).map(([k, p]) => sl(p.label, "p:" + k, i, (l.params || {})[k] ?? p.default, p.min, p.max, p.step, k === "midi" ? (v) => A.nn(+v) : k === "reverse" ? onoff : null)).join("");
       c += sl("Start (ms)", "start", i, l.start || 0, 0, 2000, 5) + sl("Level", "gain", i, l.gain ?? 0.8, 0, 1.5, 0.01) + sl("Pitch (semitones)", "pitch", i, l.pitch || 0, -24, 24, 1);
       return c + "</div>";
-    }).join("") + '<button class="btn dash" id="sfxAddLayer" style="min-height:120px">+ Add layer</button></div>';
-    h += '<div class="card" style="padding:16px;gap:10px;max-width:520px"><span class="lab">Finish</span>' + sl("Reverb", "reverb", -1, s.reverb || 0, 0, 1, 0.01) + sl("Bitcrush", "crush", -1, s.crush || 0, 0, 1, 0.01) + sl("Stereo width", "width", -1, s.width ?? 0.3, 0, 1, 0.01) + "</div>";
+    }).join("") + '<div style="display:grid;gap:12px"><button class="btn dash" id="sfxAddLayer" style="min-height:54px">+ Add layer</button>' +
+      '<button class="btn dash" id="sfxAddRec" style="min-height:54px" title="WAV, FLAC, OGG, MP3 or AIFF, up to 30 s">+ Add recording</button></div></div>';
+    h += '<div style="display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start">';
+    h += '<div class="card" style="padding:16px;gap:10px;flex:1 1 300px;max-width:520px"><span class="lab">Finish</span>' + sl("Reverb", "reverb", -1, s.reverb || 0, 0, 1, 0.01) + sl("Bitcrush", "crush", -1, s.crush || 0, 0, 1, 0.01) + sl("Stereo width", "width", -1, s.width ?? 0.3, 0, 1, 0.01) + "</div>";
+    const n = setSize(s);
+    h += '<div class="card" style="padding:16px;gap:10px;flex:1 1 300px;max-width:520px"><span class="lab">Variation set</span>' +
+      '<small style="color:var(--muted);line-height:1.45">Games play a random one each time, so repeated sounds (footsteps, hits) never sound copy-pasted. File 1 is the sound above.</small>' +
+      sl("Files in export", "set", -1, n, 1, 16, 1) + sl("Pitch range (± semitones)", "pitch_range", -1, s.pitch_range || 0, 0, 3, 0.1) + sl("Volume range (dB quieter)", "vol_range", -1, s.vol_range || 0, 0, 6, 0.5) +
+      '<button class="btn" id="sfxRandom"' + (n > 1 ? "" : " disabled") + '>Play a random variation</button><small id="sfxVarInfo" style="color:var(--muted)"></small></div></div>';
     ed.innerHTML = h; draw();
   };
+  const onoff = (v) => (+v ? "On" : "Off");
   function sl(label, key, i, v, min, max, step, fmt) {
-    return '<label class="prm"><span class="t"><span>' + esc(label) + "</span><b>" + esc(fmt ? fmt(v) : (+v).toFixed(step >= 1 ? 0 : 2)) + '</b></span><input type="range" data-sk="' + key + '" data-li="' + i + '" min="' + min + '" max="' + max + '" step="' + step + '" value="' + v + '"' + (fmt ? ' data-note="1"' : "") + "></label>";
+    return '<label class="prm"><span class="t"><span>' + esc(label) + "</span><b>" + esc(fmt ? fmt(v) : (+v).toFixed(step >= 1 ? 0 : 2)) + '</b></span><input type="range" data-sk="' + key + '" data-li="' + i + '" min="' + min + '" max="' + max + '" step="' + step + '" value="' + v + '"' + (fmt === onoff ? ' data-onoff="1"' : fmt ? ' data-note="1"' : "") + "></label>";
+  }
+
+  // ---------------------------------------------------------------- recordings
+  // Opens the file picker; resolves with a decoded, stored recording ({ media, media_name, media_seconds }) or null.
+  function pickRecording() {
+    return new Promise((resolve) => {
+      const inp = document.createElement("input"); inp.type = "file";
+      inp.accept = "audio/*,.wav,.flac,.ogg,.oga,.mp3,.aif,.aiff,.m4a";
+      inp.addEventListener("change", async () => {
+        const f = inp.files && inp.files[0]; if (!f) { resolve(null); return; }
+        A.status("Importing " + f.name, true);
+        try {
+          const d = await A.decodeRecording(f); const mid = await A.saveRecording(d.bytes);
+          A.status("Recording imported"); if (d.trimmed) A.toast("Only the first 30 seconds of “" + f.name + "” are used.");
+          resolve({ media: mid, media_name: f.name, media_seconds: Math.round(d.seconds * 100) / 100 });
+        } catch (e) { A.toast("Import failed: " + String(e.message || e).slice(0, 160), 6000); A.status("Import failed"); resolve(null); }
+      });
+      inp.click();
+    });
   }
   function draw() { const s = sx(); if (!s) return; const b = bufs[s.id]; const ok = b && b.sig === sig(s);
     A.drawWave($("#sfxWave"), ok ? b.buf : null, A.au.playing === "sfx:" + s.id ? A.pos() : -1);
@@ -57,11 +92,25 @@
     let b = bufs[id];
     if (!b || b.sig !== sig(s)) {
       A.status("Rendering sound", true); const st = $("#sfxStats"); if (st && selId === id) st.innerHTML = '<div><span class="lab">Status</span><b>Rendering…</b></div>';
-      try { const r = await A.call("render_sfx", A.renderSong(), id); b = bufs[id] = { sig: sig(s), buf: A.toBuffer(r), stats: r.stats }; A.status("Sound rendered"); }
+      try { const song = A.renderSong(); await A.ensureMedia(song); const r = await A.call("render_sfx", song, id); b = bufs[id] = { sig: sig(s), buf: A.toBuffer(r), stats: r.stats }; A.status("Sound rendered"); }
       catch (e) { A.toast("Sound render failed: " + e.message.slice(0, 140)); A.status("Render failed"); return; }
     }
     A.play("sfx:" + id, b.buf, false); A.renderSfx();
   };
+  // another member of the variation set (index 1..n-1), never the one played just before
+  async function playVariation() {
+    const s = sx(); if (!s || !A.engineReady) return; const n = setSize(s); if (n < 2) return;
+    let i = 1 + Math.floor(Math.random() * (n - 1)); if (n > 2 && i === lastVar) i = 1 + (i % (n - 1)); lastVar = i;
+    const key = s.id + ":" + i; let b = bufs[key];
+    if (!b || b.sig !== sigVar(s)) {
+      A.status("Rendering variation", true);
+      try { const song = A.renderSong(); await A.ensureMedia(song); const r = await A.call("render_sfx", song, s.id, i); b = bufs[key] = { sig: sigVar(s), buf: A.toBuffer(r), stats: r.stats }; A.status("Variation rendered"); }
+      catch (e) { A.toast("Render failed: " + e.message.slice(0, 140)); A.status("Render failed"); return; }
+    }
+    A.play("sfx:" + key, b.buf, false);
+    const st = typeof b.stats === "string" ? JSON.parse(b.stats) : b.stats, info = $("#sfxVarInfo");
+    if (info) info.textContent = "File " + (i + 1) + " of " + n + " · " + (st.pitch >= 0 ? "+" : "") + st.pitch + " semitones · " + st.gain_db + " dB";
+  }
   const changed = () => { A.renderSfx(); clearTimeout(changed.t); changed.t = setTimeout(() => { const s = sx(); if (s && s.layers.length) A.playSfx(s.id, true); }, 250); };
 
   A.bindSfx = () => {
@@ -75,22 +124,31 @@
       const pl = t.closest("[data-sfxplay]"); if (pl) { e.stopPropagation(); A.playSfx(pl.dataset.sfxplay); return; }
       const it = t.closest("[data-sfx]"); if (it) { selId = it.dataset.sfx; A.renderSfx(); return; }
       const s = sx(); if (!s) return;
+      if (t.closest("#sfxRandom")) { playVariation(); return; }
       if (t.closest("#sfxVary")) { A.edit(() => { s.variation = (s.variation || 0) + 1; }, { render: false }); changed(); return; }
       if (t.closest("#sfxDup")) { const c = A.clone(s); c.id = A.uid(); c.name += " 2"; A.edit(() => { A.song.sfx.push(c); }, { render: false }); selId = c.id; A.renderSfx(); return; }
       if (t.closest("#sfxDel")) { if (await A.confirm("Delete sound", "Delete “" + s.name + "”? You can undo this.", "Delete")) { A.edit(() => { A.song.sfx = A.song.sfx.filter((x) => x !== s); }, { render: false }); selId = null; A.renderSfx(); } return; }
+      if (t.closest("#sfxAddRec")) { const r = await pickRecording(); if (!r) return;
+        A.edit(() => { s.layers.push(L("sample", Object.assign({ gain: 0.8 }, r))); }, { render: false }); changed(); return; }
+      const rp = t.closest("[data-lrep]"); if (rp) { const i = +rp.dataset.lrep, r = await pickRecording(); if (!r) return;
+        A.edit(() => { Object.assign(s.layers[i], r); }, { render: false }); changed(); return; }
       if (t.closest("#sfxAddLayer")) { A.edit(() => { s.layers.push(L("noise_burst", { gain: 0.6 })); }, { render: false }); changed(); return; }
       const ld = t.closest("[data-ldel]"); if (ld) { A.edit(() => { s.layers.splice(+ld.dataset.ldel, 1); }, { render: false }); changed(); return; }
     });
     root.addEventListener("keydown", (e) => { const it = e.target.closest("[data-sfx]"); if (it && e.target === it && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); it.click(); } });
     root.addEventListener("input", (e) => { const t = e.target; if (!t.dataset.sk) return; const b = t.previousElementSibling.querySelector("b");
-      b.textContent = t.dataset.note ? A.nn(+t.value) : (+t.value).toFixed(+t.step >= 1 ? 0 : 2); });
-    root.addEventListener("change", (e) => {
+      b.textContent = t.dataset.onoff ? onoff(t.value) : t.dataset.note ? A.nn(+t.value) : (+t.value).toFixed(+t.step >= 1 ? 0 : 2); });
+    root.addEventListener("change", async (e) => {
       const t = e.target; const s = sx(); if (!s) return;
       if (t.id === "sfxName") { A.edit(() => { s.name = t.value.trim() || "Sound"; }, { render: false }); A.renderSfx(); return; }
       const i = +t.dataset.li;
       if (t.dataset.sk) { const k = t.dataset.sk, v = +t.value;
-        A.edit(() => { if (i < 0) s[k] = v; else if (k.startsWith("p:")) { s.layers[i].params = s.layers[i].params || {}; s.layers[i].params[k.slice(2)] = v; } else s.layers[i][k] = v; }, { render: false }); changed(); return; }
-      if (t.dataset.ltype) { A.edit(() => { const l = s.layers[+t.dataset.ltype]; l.type = t.value; l.params = {}; }, { render: false }); changed(); return; }
+        A.edit(() => { if (i < 0) s[k] = v; else if (k.startsWith("p:")) { s.layers[i].params = s.layers[i].params || {}; s.layers[i].params[k.slice(2)] = v; } else s.layers[i][k] = v; }, { render: false });
+        if (i < 0 && SET_KEYS.includes(k)) { A.renderSfx(); return; } changed(); return; }
+      if (t.dataset.ltype) { const i = +t.dataset.ltype, l = s.layers[i];
+        if (t.value === "sample" && !l.media) { const r = await pickRecording(); if (!r) { A.renderSfx(); return; }
+          A.edit(() => { l.type = "sample"; l.params = {}; Object.assign(l, r); }, { render: false }); changed(); return; }
+        A.edit(() => { l.type = t.value; l.params = {}; }, { render: false }); changed(); return; }
       if (t.dataset.lsound) { A.edit(() => { s.layers[+t.dataset.lsound].sound = t.value; }, { render: false }); changed(); return; }
       if (t.dataset.lvoice) { A.edit(() => { s.layers[+t.dataset.lvoice].voice = t.value; }, { render: false }); changed(); return; }
     });

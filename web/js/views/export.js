@@ -34,6 +34,8 @@
         (off ? (k === "song" ? "Add sections in the Song tab first." : "None in this project yet.") : d) + "</small></span></label>";
     }).join("");
     $("#o-bits").value = o.bits === "float" ? "float" : "16";
+    $("#o-rate").value = String(o.rate) === "48000" ? "48000" : "44100";
+    $("#o-sfxch").value = o.mono_sfx ? "mono" : "stereo";
     $("#o-master").value = A.song.mix.master || "game"; $("#o-lufs").value = String(A.song.mix.lufs ?? -16);
     if ($("#o-fmt")) { const have = [...$("#o-fmt").options].map((x) => x.value); $("#o-fmt").value = have.includes(o.fmt) ? o.fmt : have.includes("ogg") ? "ogg" : "wav"; fmtNote(); }
     preflight();
@@ -67,12 +69,13 @@
     mp3: ["MP3", "For sharing: 320 kbps, plays everywhere. MP3 adds a tiny gap at the loop point, so the Godot pack stays WAV: use OGG for game loops."],
   };
   function fmtNote() { const n = $("#fmtNote"), f = $("#o-fmt"); if (n && f && FORMATS[f.value]) n.textContent = FORMATS[f.value][1]; }
-  const collect = () => { const o = {}; A.$$("#exOpts [data-o]").forEach((c) => { o[c.dataset.o] = c.checked && !c.disabled; }); o.bits = $("#o-bits").value === "float" ? "float" : 16; return o; };
+  const collect = () => { const o = {}; A.$$("#exOpts [data-o]").forEach((c) => { o[c.dataset.o] = c.checked && !c.disabled; }); o.bits = $("#o-bits").value === "float" ? "float" : 16;
+    o.rate = $("#o-rate").value === "48000" ? 48000 : 44100; o.mono_sfx = $("#o-sfxch").value === "mono"; return o; };
   async function doExport() {
     const b = $("#exportBtn");
     if (!A.DESK && readyZip) { if (await A.saveFile(readyZip.name, readyZip.data.slice(0))) { A.toast("Saved."); readyZip = null; b.textContent = "Export .zip"; } return; }
     if (!A.engineReady || !A.song) return;
-    const opt = collect(); if (!Object.entries(opt).some(([k, v]) => k !== "bits" && v)) { A.toast("Pick at least one thing to export."); return; }
+    const opt = collect(); if (!Object.entries(opt).some(([k, v]) => !["bits", "rate", "mono_sfx"].includes(k) && v)) { A.toast("Pick at least one thing to export."); return; }
     b.disabled = true; b.textContent = "Rendering export…"; A.status("Exporting (long versions take a while)", true); const t0 = performance.now();
     try {
       if (A.DESK) {
@@ -80,7 +83,7 @@
         A.status("Exported " + r.files + " files"); $("#exNote").textContent = "Saved to " + r.path; $("#revealBtn").style.display = "";
         A.toast("Exported " + r.files + " files in " + Math.round((performance.now() - t0) / 1000) + " s."); b.textContent = "Export to project folder";
       } else {
-        const r = await A.call("export", A.renderSong(), opt); const mb = (r.data.length / 1048576).toFixed(1);
+        const song = A.renderSong(); if (opt.sfx) await A.ensureMedia(song); const r = await A.call("export", song, opt); const mb = (r.data.length / 1048576).toFixed(1);
         readyZip = { name: A.slug(A.song.name) + ".zip", data: r.data }; A.status("Export ready (" + mb + " MB)");
         b.textContent = "Save .zip (" + mb + " MB)"; A.toast("Export rendered. Press Save .zip to download it.");
       }
@@ -104,7 +107,7 @@
     const root = $("#v-export");
     root.addEventListener("change", (e) => {
       const t = e.target;
-      if (t.dataset.o || t.id === "o-bits" || t.id === "o-fmt") { heavyNote(); const o = Object.assign(opts(), collect()); if ($("#o-fmt")) { o.fmt = $("#o-fmt").value; fmtNote(); } A.store.set("ops.exportOpts", o); readyZip = null; if (!A.DESK) $("#exportBtn").textContent = "Export .zip"; return; }
+      if (t.dataset.o || t.id === "o-bits" || t.id === "o-rate" || t.id === "o-sfxch" || t.id === "o-fmt") { heavyNote(); const o = Object.assign(opts(), collect()); if ($("#o-fmt")) { o.fmt = $("#o-fmt").value; fmtNote(); } A.store.set("ops.exportOpts", o); readyZip = null; if (!A.DESK) $("#exportBtn").textContent = "Export .zip"; return; }
       if (t.id === "o-master") { A.edit(() => { A.song.mix.master = t.value; }); return; }
       if (t.id === "o-lufs") { A.edit(() => { A.song.mix.lufs = +t.value; }); return; }
     });

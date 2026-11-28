@@ -6,6 +6,10 @@ The same interface and the same engine run in two places:
 - **Desktop app** (Windows, Mac, Linux): a normal app with its own window, menus and icon. The Python engine runs
   natively, so it renders faster. Projects are saved as folders in *Documents / Odd Pixel Sound Engine*, and exports
   (WAV or OGG, stems, MIDI, the Godot pack) go straight into those folders. Works offline.
+- **Sound designer features**: export as WAV, FLAC, OGG or MP3 (desktop app) at 44.1 or 48 kHz; loop files carry
+  their loop points (WAV `smpl` chunk); sound effects can export as variation sets (`name_01` … `name_16`, with
+  random pitch and level ranges; the Godot script plays a random one, never the same twice in a row), in mono for
+  3D sound; and your own recordings (WAV, FLAC, OGG, MP3, AIFF) can be layered into sound effects.
 - **Web app** (`web/`): runs the Python engine in the browser with Pyodide. Upload `web/` to any static host
   (GitHub Pages, Netlify, Cloudflare Pages) and open `index.html`.
 
@@ -26,7 +30,7 @@ These warnings appear because the app isn't code-signed with a paid developer ce
 GitHub builds and tests the apps every time you push to `main` (see the **Actions** tab). To publish a release:
 
 1. Go to **Releases › Draft a new release**.
-2. Under **Choose a tag**, type a new version such as `v6.1.1` and pick **Create new tag**.
+2. Under **Choose a tag**, type a new version such as `v6.2.1` and pick **Create new tag**.
 3. Click **Publish release**. About 15 minutes later, the installers are attached to it.
 
 Before each build is published, GitHub tests the engine on its own (render, then export WAV, OGG and MIDI) and the

@@ -25,7 +25,8 @@ function fromBase64(s) {
 }
 const ENGINE_FILES = ["core.py", "instruments.py", "fx.py", "theory.py", "expressive.py", "toolkit.py",
   "studio.py", "longform.py", "sfxkit.py", "web.py", "OddPixelMusic.gd"];
-const ALLOWED = new Set(["catalog", "render", "audition", "suggest", "render_cue", "render_sfx", "export", "clear_cache"]);
+const ALLOWED = new Set(["catalog", "render", "audition", "suggest", "render_cue", "render_sfx", "export", "clear_cache",
+  "media_put", "media_list"]);
 let py = null, web = null, ready = null;
 
 function progress(text, pct) { self.postMessage({ type: "progress", text, pct }); }

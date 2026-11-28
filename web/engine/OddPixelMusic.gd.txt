@@ -8,7 +8,8 @@ extends Node
 ##   OddPixelMusic.play_with_intro("my_track", "riser") # a cue first, track lands when the cue ends
 ##   OddPixelMusic.set_intensity(1.0)                 # 0 ambient .. 3 full (fades layers in/out)
 ##   OddPixelMusic.cue("my_cue")                      # project cue, quantised to the next beat/bar
-##   OddPixelMusic.sfx("laser_shot", 0.05)            # a project sound effect, with slight random pitch
+##   OddPixelMusic.sfx("laser_shot", 0.05)            # a project sound effect (a random one of its variations),
+##                                                    # with slight random pitch
 ##   OddPixelMusic.muffle(0.8)                        # low-pass the music (pause menu, underwater, damage)
 ##   OddPixelMusic.duck(-8.0, 1.5)                    # dip the music for 1.5 s (announcer line)
 ##   OddPixelMusic.beat.connect(_on_beat)             # pulse your HUD in time with the music
@@ -42,6 +43,7 @@ var _lp: AudioEffectLowPassFilter
 var _lp_index := -1
 var _last_pos := 0.0
 var _loops := 0
+var _last_sfx := {}  # sound name -> index of its variation played last
 var _last_beat := -1
 var _last_section := ""
 var _duck_db := 0.0
@@ -267,10 +269,26 @@ func sfx_names() -> Array:
 	return manifest.get("sfx", {}).keys()
 
 
+func sfx_variations(sfx_name: String) -> int:
+	## How many files a sound effect has (1, or the size of its variation set).
+	var entry = manifest.get("sfx", {}).get(sfx_name, "")
+	return entry.size() if entry is Array else (1 if entry is String and entry != "" else 0)
+
+
 func sfx(sfx_name: String, pitch_variation := 0.0, volume_db := 0.0) -> AudioStreamPlayer:
 	## Plays a sound effect from the project's SFX tab right away (not tied to the beat).
+	## A sound exported as a variation set plays a random one of its files, never the same one twice in a row.
 	## pitch_variation 0.05 = up to ±5 % random pitch, so repeated shots don't sound identical.
-	var f: String = manifest.get("sfx", {}).get(sfx_name, "")
+	var entry = manifest.get("sfx", {}).get(sfx_name, "")
+	var f := ""
+	if entry is Array and not entry.is_empty():
+		var i := randi() % entry.size()
+		if entry.size() > 1 and i == int(_last_sfx.get(sfx_name, -1)):
+			i = (i + 1 + randi() % (entry.size() - 1)) % entry.size()
+		_last_sfx[sfx_name] = i
+		f = str(entry[i])
+	elif entry is String:
+		f = entry
 	if f == "":
 		push_warning("OddPixelMusic: no sound effect %s" % sfx_name)
 		return null

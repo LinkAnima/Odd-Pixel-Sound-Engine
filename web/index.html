@@ -392,6 +392,8 @@ body.guided{padding-bottom:84px}
       </fieldset>
       <div style="display:flex;flex-wrap:wrap;gap:16px" id="exFormats">
         <label class="lab col">Bit depth<select id="o-bits"><option value="16">16-bit</option><option value="float">32-bit float</option></select></label>
+        <label class="lab col">Sample rate<select id="o-rate"><option value="44100">44.1 kHz</option><option value="48000">48 kHz (games, video)</option></select></label>
+        <label class="lab col">Sound effects<select id="o-sfxch"><option value="stereo">Stereo</option><option value="mono">Mono (for 3D sound)</option></select></label>
         <label class="lab col">Loudness<select id="o-lufs"><option value="-16">−16 LUFS (games)</option><option value="-14">−14 LUFS (streaming)</option><option value="-18">−18 LUFS (quiet)</option></select></label>
         <label class="lab col">Mastering<select id="o-master"><option value="game">Game (dynamic)</option><option value="album">Album (glued)</option><option value="gentle">Gentle</option><option value="off">Off</option></select></label>
       </div>
@@ -417,6 +419,7 @@ body.guided{padding-bottom:84px}
 <script src="js/util.js"></script>
 <script src="js/engine.js"></script>
 <script src="js/audio.js"></script>
+<script src="js/media.js"></script>
 <script src="js/state.js"></script>
 <script src="js/lane.js"></script>
 <script src="js/midi.js"></script>

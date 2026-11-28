@@ -26,7 +26,7 @@ import scipy.signal, scipy.io.wavfile, scipy.ndimage  # noqa: F401
 threading.stack_size(32 * 1024 * 1024)
 
 APP = "Odd Pixel Sound Engine"
-VERSION = "6.1.0"
+VERSION = "6.2.0"
 FROZEN = getattr(sys, "frozen", False)
 BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WEB = os.path.join(BASE, "web")
@@ -106,7 +106,8 @@ def load_engine():
 
 WEB_ENGINE = None
 ENGINE_LOCK = threading.Lock()  # the engine's caches aren't thread-safe: one call at a time, in order
-ENGINE_CMDS = {"catalog", "render", "audition", "suggest", "render_cue", "render_sfx", "export", "clear_cache"}
+ENGINE_CMDS = {"catalog", "render", "audition", "suggest", "render_cue", "render_sfx", "export", "clear_cache",
+               "media_put", "media_list"}
 
 
 try:
@@ -138,6 +139,8 @@ def engine_call(cmd, args):
     if cmd not in ENGINE_CMDS:
         raise ValueError("unknown command " + str(cmd))
     with ENGINE_LOCK:
+        if cmd in ("render_sfx", "export") and args:
+            load_media(args[0])
         t0 = time.perf_counter()
         res = getattr(WEB_ENGINE, cmd)(*args)
         ms = round((time.perf_counter() - t0) * 1000)
@@ -161,6 +164,38 @@ def project_dir(pid):
     if not isinstance(pid, str) or not ID_OK.match(pid):
         raise ValueError("bad project id")
     return os.path.join(PROJECTS, pid)
+
+
+def media_path(pid, mid):
+    if not isinstance(mid, str) or not ID_OK.match(mid):
+        raise ValueError("bad recording id")
+    return os.path.join(project_dir(pid), "media", mid + ".wav")
+
+
+def load_media(song_json):
+    """Put the project's recordings into the engine (once per run): they live in the project's media folder."""
+    song = json.loads(song_json) if isinstance(song_json, str) else song_json
+    for mid in WEB_ENGINE.media_used(song):
+        if mid not in WEB_ENGINE.MEDIA:
+            f = media_path(song.get("id"), mid)
+            if os.path.isfile(f):
+                with open(f, "rb") as fh:
+                    WEB_ENGINE.media_put(mid, fh.read())
+
+
+def save_media(pid, mid, data):
+    """A recording imported in the page: the WAV the page made from it (44.1 kHz float, mono)."""
+    if len(data) > 64 * 1024 * 1024:
+        raise ValueError("recording too large")
+    f = media_path(pid, mid)
+    os.makedirs(os.path.dirname(f), exist_ok=True)
+    with ENGINE_LOCK:
+        info = json.loads(WEB_ENGINE.media_put(mid, data))  # also checks it's a readable WAV
+    tmp = f + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, f)
+    return info
 
 
 def write_json(path, obj):
@@ -391,10 +426,15 @@ class Handler(BaseHTTPRequestHandler):
         global LAST_PING
         if not self._allowed():
             return self._send(403, {"error": "forbidden"})
-        path = urlparse(self.path).path
+        url = urlparse(self.path)
+        path = url.path
         try:
             n = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(n) if n else b"{}"
+            if path == "/api/media":  # raw WAV bytes: /api/media?project=<id>&id=<recording id>
+                from urllib.parse import parse_qs
+                q = parse_qs(url.query)
+                return self._send(200, save_media(q.get("project", [""])[0], q.get("id", [""])[0], raw))
             body = json.loads(raw or b"{}")
             LAST_PING = time.time()
             if path == "/api/engine":
@@ -489,10 +529,24 @@ def selftest():
     WEB_ENGINE = load_engine()
     with open(os.path.join(WEB, "examples.json"), encoding="utf-8") as fh:
         song = dict(json.load(fh)[0], id="selftest")
+    # an imported recording (saved to the project folder, then loaded back from it) in a sound with a variation set
+    from scipy.io import wavfile
+    t = np.arange(int(0.6 * 48000)) / 48000
+    b = io.BytesIO()
+    wavfile.write(b, 48000, (np.stack([np.sin(2 * np.pi * 220 * t), np.sin(2 * np.pi * 330 * t)], 1) * 0.4 * np.exp(-4 * t)[:, None]).astype(np.float32))
+    save_media("selftest", "rec1", b.getvalue())
+    WEB_ENGINE.MEDIA.clear()  # so the render below has to load it from the project folder
+    song["sfx"] = [{"id": "fx1", "name": "Selftest hit", "reverb": 0.2, "crush": 0, "width": 0.3, "variation": 0,
+                    "set": 3, "pitch_range": 1, "vol_range": 2,
+                    "layers": [{"type": "sample", "media": "rec1", "params": {"fade": 0.05}, "start": 0, "gain": 0.8, "pitch": 0},
+                               {"type": "noise_burst", "params": {"length": 0.1}, "start": 0, "gain": 0.4, "pitch": 0}]}]
+    head, _ = engine_call("render_sfx", [json.dumps(song), "fx1", 2])
+    assert head["kind"] == "audio" and head["n"] > 0.6 * WEB_ENGINE.SR * 0.8, head
+    say("recording + variation ok: %d samples, %s semitones, %s dB" % (head["n"], head["stats"]["pitch"], head["stats"]["gain_db"]))
     head, _ = engine_call("render", [json.dumps(song), "loop"])
     assert head["kind"] == "audio" and head["n"] > 0, head
     say("render ok: %d samples in %d ms, %s LUFS" % (head["n"], head["stats"]["render_ms"], head["stats"]["lufs"]))
-    opts = {"loop": True, "midi": True, "godot": True, "bits": 16}
+    opts = {"loop": True, "midi": True, "godot": True, "sfx": True, "bits": 16}
     assert FORMATS_OK == ["wav", "flac", "ogg", "mp3"], "encoders missing: " + str(FORMATS_OK)
     for fmt in FORMATS_OK:
         out = {}  # on a thread, like a real request: catches stack-size crashes in the encoders
@@ -505,7 +559,22 @@ def selftest():
         pack = {os.path.splitext(n)[1] for _, _, ns in os.walk(os.path.join(r["path"], "godot", "music")) for n in ns
                 if n.endswith((".wav", ".ogg", ".mp3", ".flac"))}
         assert pack == {".ogg" if fmt == "ogg" else ".wav"}, "Godot pack: %s" % pack
+        sfx = sorted(n for _, _, ns in os.walk(os.path.join(r["path"], "sfx")) for n in ns)
+        assert sfx == ["sfx_selftest_hit_%02d.%s" % (i, fmt) for i in (1, 2, 3)], sfx
         say("export %s ok: %d files" % (fmt, r["files"]))
+    # 48 kHz, mono sound effects, loop points in the loop file
+    data = engine_call("export", [json.dumps(song), json.dumps({"loop": True, "sfx": True, "rate": 48000, "mono_sfx": True})])[1]
+    import warnings
+    from scipy.io import wavfile
+    warnings.filterwarnings("ignore", "Chunk", wavfile.WavFileWarning)  # scipy skips the loop-point chunk: expected
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        names = z.namelist()
+        loop = z.read(next(n for n in names if n.count("/") == 1 and n.endswith(".wav")))
+        sr, _ = wavfile.read(io.BytesIO(loop))
+        assert sr == 48000 and b"smpl" in loop, "48 kHz loop with loop points"
+        sr, x = wavfile.read(io.BytesIO(z.read(next(n for n in names if "/sfx/" in n))))
+        assert sr == 48000 and x.ndim == 1, "48 kHz mono sound effect"
+    say("48 kHz, mono and loop points ok")
     shutil.rmtree(project_dir("selftest"), ignore_errors=True)
     say("selftest passed")
 

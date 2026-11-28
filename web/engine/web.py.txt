@@ -193,7 +193,53 @@ SFX_LAYERS = {  # type: (label, params)
     "crash": ("Crash", {"length": P(0.3, 4, 2.2, "Length (s)", 0.01)}),
     "drum": ("Drum hit", {}),
     "tone": ("Tone (instrument)", {"midi": P(24, 96, 72, "Pitch (MIDI)", 1), "length": P(0.05, 3, 0.4, "Length (s)", 0.01)}),
+    "sample": ("Recording", {"trim": P(0, 30, 0, "Start in recording (s)", 0.01),
+                             "length": P(0, 30, 0, "Length (s, 0 = to the end)", 0.01),
+                             "fade": P(0, 3, 0.02, "Fade out (s)", 0.01), "reverse": P(0, 1, 0, "Reverse", 1)}),
 }
+
+# ------------------------------------------------------------------ recordings (sound-effect layers of type "sample")
+# The audio never travels inside the project: the page (browser) or the desktop server puts each recording here
+# once, by id, and sound effects refer to it. Stored mono at the engine's rate.
+MEDIA = {}
+MEDIA_MAX_SECONDS = 120
+
+
+def media_put(media_id, data):
+    """Add a recording: WAV bytes (any rate, any channels; int or float). Returns its length in seconds."""
+    import re
+    from scipy.io import wavfile
+    if not re.match(r"^[A-Za-z0-9_-]{1,64}$", str(media_id)):
+        raise ValueError("bad recording id")
+    if hasattr(data, "to_py"):  # from the browser worker (Pyodide): a JavaScript Uint8Array
+        data = data.to_py()
+    sr, x = wavfile.read(io.BytesIO(bytes(data)))
+    if x.dtype.kind in "iu":
+        x = x.astype(np.float64) / (np.iinfo(x.dtype).max + (1 if x.dtype.kind == "i" else 0))
+        if x.min() >= 0:  # unsigned 8-bit
+            x = x * 2 - 1
+    x = np.asarray(x, np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    if sr != SR:
+        from fractions import Fraction
+        from scipy import signal
+        f = Fraction(SR, int(sr)).limit_denominator(1000)
+        x = signal.resample_poly(x, f.numerator, f.denominator)
+    x = x[: int(MEDIA_MAX_SECONDS * SR)]
+    MEDIA[str(media_id)] = x.astype(np.float32)
+    return json.dumps({"seconds": round(len(x) / SR, 3)})
+
+
+def media_list():
+    return json.dumps(sorted(MEDIA))
+
+
+def media_used(song):
+    """Ids of the recordings a project's sound effects use."""
+    song = _loads(song)
+    return sorted({l.get("media") for s in song.get("sfx", []) for l in s.get("layers", [])
+                   if l.get("type") == "sample" and l.get("media")})
 
 # ------------------------------------------------------------------ catalog
 
@@ -968,6 +1014,24 @@ def _sfx_layer(K, layer, song):
         return K.downlifter(prm["length"])
     if t == "crash":
         return K.crash(prm["length"])
+    if t == "sample":
+        x = MEDIA.get(layer.get("media"))
+        if x is None:
+            raise RuntimeError("Recording not loaded: " + str(layer.get("media_name") or layer.get("media")))
+        x = np.asarray(x[int(prm["trim"] * SR):], float)
+        if prm["length"] > 0:
+            x = x[: int(prm["length"] * SR)]
+        if prm["reverse"]:
+            x = x[::-1]
+        x = x.copy()
+        n = len(x)
+        if n:
+            a = min(n, int(0.002 * SR))  # 2 ms fade in: no click where the trim cuts into the recording
+            x[:a] *= np.linspace(0, 1, a)
+            f = min(n, int(prm["fade"] * SR))
+            if f > 0:
+                x[n - f:] *= np.linspace(1, 0, f)
+        return x if n else np.zeros(100)
     if t == "drum":
         s = layer.get("sound", "kick")
         return DRUMS[s][1](K, root, {}) if s in DRUMS else np.zeros(100)
@@ -986,12 +1050,16 @@ def _sfx_layer(K, layer, song):
     return np.zeros(100)
 
 
-def render_sfx(song_json, sfx_id):
-    """One sound effect: layers (each with start time, level, pitch shift), then optional crush and reverb."""
+def render_sfx(song_json, sfx_id, index=0):
+    """One sound effect: layers (each with start time, level, pitch shift), then optional crush and reverb.
+    index > 0: another member of the sound's variation set (fresh random detail, plus a random pitch and level
+    within the sound's pitch_range (± semitones) and vol_range (dB, downwards only)). index 0 is the editor's sound."""
     import sfxkit
     song = _loads(song_json)
     sx = next(s for s in song.get("sfx", []) if s["id"] == sfx_id)
-    K = Kit(np.random.default_rng([int(song.get("seed", 1)), _crc(sfx_id), int(sx.get("variation", 0))]))
+    index = int(index or 0)
+    variation = int(sx.get("variation", 0)) + index
+    K = Kit(np.random.default_rng([int(song.get("seed", 1)), _crc(sfx_id), variation]))
     pieces = []
     for layer in sx.get("layers", []):
         x = np.asarray(_sfx_layer(K, layer, song), float)
@@ -1026,21 +1094,62 @@ def render_sfx(song_json, sfx_id):
     st = np.stack([L, R], 1)
     st = sfxkit.finish(st, 0.89)
     L, R = st[:, 0], st[:, 1]
+    semis = gain_db = 0.0
+    if index > 0:
+        rng = np.random.default_rng([int(song.get("seed", 1)), _crc(sfx_id), variation, 7919])
+        pr, vr = float(sx.get("pitch_range", 0)), float(sx.get("vol_range", 0))
+        semis = float(rng.uniform(-pr, pr)) if pr > 0 else 0.0
+        gain_db = -float(rng.uniform(0, vr)) if vr > 0 else 0.0
+        if semis:  # played faster or slower, like a sampler: higher is also shorter
+            r = 2 ** (semis / 12)
+            idx = np.arange(0, len(L) - 1, r)
+            L, R = np.interp(idx, np.arange(len(L)), L), np.interp(idx, np.arange(len(R)), R)
+        if gain_db:
+            L, R = L * 10 ** (gain_db / 20), R * 10 ** (gain_db / 20)
     return {"L": L.astype(np.float32), "R": R.astype(np.float32),
-            "stats": json.dumps({"seconds": round(len(L) / SR, 3), "samples": len(L)})}
+            "stats": json.dumps({"seconds": round(len(L) / SR, 3), "samples": len(L), "index": index,
+                                 "pitch": round(semis, 2), "gain_db": round(gain_db, 2)})}
 
 
 # ------------------------------------------------------------------ export
 
-def _wav_bytes(L, R, bits=16):
+def _resample(x, rate, loop):
+    """From the engine's 44.1 kHz to `rate`. A loop is treated as one cycle (FFT resampling), so its seam stays
+    clean and every layer of the same loop keeps exactly the same length (they stay sample-locked)."""
+    if rate == SR:
+        return x
+    from scipy import signal
+    if loop:
+        return signal.resample(x, int(round(len(x) * rate / SR)))
+    from fractions import Fraction
+    f = Fraction(rate, SR)
+    return signal.resample_poly(x, f.numerator, f.denominator)
+
+
+def _smpl_chunk(n, rate):
+    """WAV 'smpl' chunk with one forward loop over the whole file: game engines and samplers that read it
+    (Godot's WAV import, FMOD, Unreal and most samplers) loop the file without any setup."""
+    import struct
+    head = struct.pack("<9I", 0, 0, int(round(1e9 / rate)), 60, 0, 0, 0, 1, 0)
+    loop = struct.pack("<6I", 0, 0, 0, n - 1, 0, 0)  # cue id, forward, start, end (inclusive), fraction, forever
+    return b"smpl" + struct.pack("<I", len(head) + len(loop)) + head + loop
+
+
+def _wav_bytes(L, R, bits=16, rate=SR, loop=False, mono=False):
+    import struct
     from scipy.io import wavfile
+    L, R = _resample(np.asarray(L, float), rate, loop), _resample(np.asarray(R, float), rate, loop)
+    y = ((L + R) / 2) if mono else np.stack([L, R], 1)
     b = io.BytesIO()
-    y = np.stack([L, R], 1)
     if bits == "float":
-        wavfile.write(b, SR, y.astype(np.float32))
+        wavfile.write(b, rate, y.astype(np.float32))
     else:
-        wavfile.write(b, SR, (np.clip(y, -1, 1) * 32767).astype(np.int16))
-    return b.getvalue()
+        wavfile.write(b, rate, (np.clip(y, -1, 1) * 32767).astype(np.int16))
+    data = bytearray(b.getvalue())
+    if loop:
+        data += _smpl_chunk(len(y), rate)
+        struct.pack_into("<I", data, 4, len(data) - 8)  # RIFF size
+    return bytes(data)
 
 
 def _slug(s):
@@ -1081,17 +1190,25 @@ def _album(L, R, song, fade_bars=8):
 
 def export(song_json, options_json):
     """options: {"loop", "song", "long", "album", "layers", "stems", "midi", "godot", "cues", "sfx",
-    "bits": 16|"float"} -> zip bytes."""
+    "bits": 16|"float", "rate": 44100|48000, "mono_sfx": bool} -> zip bytes.
+    Loops (the loop, long loop, and the loop's layers and stems) carry their loop points in a WAV 'smpl' chunk.
+    A sound with a variation set ("set": n > 1) exports n files, name_01 .. name_nn."""
     import studio
     song = _loads(song_json)
     opt = _loads(options_json)
     bits = opt.get("bits", 16)
+    rate = 48000 if int(opt.get("rate", SR) or SR) == 48000 else SR
+    mono_sfx = bool(opt.get("mono_sfx"))
+
+    def wav(L, R, loop=False, mono=False):
+        return _wav_bytes(L, R, bits, rate, loop, mono)
+
     name = _slug(song.get("name", "track"))
     zb = io.BytesIO()
     z = zipfile.ZipFile(zb, "w", zipfile.ZIP_DEFLATED)
     z.writestr(f"{name}/project.ops.json", json.dumps({k: v for k, v in song.items() if k != "view_patterns"},
                                                        indent=1))
-    manifest = {"engine": "Odd Pixel Sound Engine v6", "project": song.get("name", ""), "format": "wav",
+    manifest = {"engine": "Odd Pixel Sound Engine v6", "project": song.get("name", ""), "format": "wav", "sample_rate": rate,
                 "intensity_levels": INTENSITY, "tracks": {}, "cues": {}, "sfx": {}}
     report = {}
     song.pop("view_patterns", None)
@@ -1103,7 +1220,7 @@ def export(song_json, options_json):
         for c in song.get("cues", []):
             r = render_cue(song, c["id"])
             f = f"{name}__cue_{_slug(c.get('name', c['id']))}.wav"
-            z.writestr(f"{name}/cues/{f}", _wav_bytes(r["L"], r["R"], bits))
+            z.writestr(f"{name}/cues/{f}", wav(r["L"], r["R"]))
             q = c.get("quantize", "beat")
             cue_files[_slug(c.get("name", c["id"]))] = {
                 "file": f, "quantize": q, "content_bars": float(c.get("bars", 1)),
@@ -1119,7 +1236,7 @@ def export(song_json, options_json):
         scale = core.LAST_SCALE
         mL, mR = _deliver(L, R, song)
         if (mode == "loop" and opt.get("loop")) or mode == "song":
-            z.writestr(f"{name}/{tag}.wav", _wav_bytes(mL, mR, bits))
+            z.writestr(f"{name}/{tag}.wav", wav(mL, mR, loop=mode == "loop"))
             report[tag] = _stats(mL, mR, T.bpm)
         gain = 1.0
         if np.abs(L).max() > 0:
@@ -1135,13 +1252,13 @@ def export(song_json, options_json):
                 if layer in groups:
                     a, b = _render_T(T, kw, solo=groups[layer], stem_scale=scale)
                     f = f"{tag}__layer_{layer}.wav"
-                    z.writestr(f"{name}/layers/{f}", _wav_bytes(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), bits))
+                    z.writestr(f"{name}/layers/{f}", wav(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), loop=mode == "loop"))
                     layer_files[layer] = f
         if opt.get("stems"):
             for bus, p in bus_of.items():
                 a, b = _render_T(T, kw, solo={bus}, stem_scale=scale)
                 z.writestr(f"{name}/stems/{tag}__{_slug(p.get('name', bus))}.wav",
-                           _wav_bytes(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), bits))
+                           wav(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), loop=mode == "loop"))
         if opt.get("midi"):
             old = core.NOTE_LOG
             core.NOTE_LOG = log = []
@@ -1168,7 +1285,8 @@ def export(song_json, options_json):
         if (mode == "loop" and opt.get("loop")) or mode == "song":
             manifest["tracks"][tag] = {
                 "bpm": T.bpm, "bars": T.bars, "beat_seconds": 60 / T.bpm, "bar_seconds": 240 / T.bpm,
-                "loop_seconds": T.n / SR, "samples": T.n, "key": [song["key"]["root"], song["key"]["mode"]],
+                "loop_seconds": round(T.n * rate / SR) / rate, "samples": int(round(T.n * rate / SR)),
+                "key": [song["key"]["root"], song["key"]["mode"]],
                 "sections": [[s, b] for s, b in getattr(T, "sections", [])], "full": f"{tag}/{tag}.wav",
                 "layers": {k: f"{tag}/{v}" for k, v in layer_files.items()},
                 "layer_levels": {k: v for k, v in lvl.items() if k in layer_files},
@@ -1180,29 +1298,35 @@ def export(song_json, options_json):
                 a, b = _render_T(Lt, kwl)
                 if opt.get("long"):
                     la, lb = _deliver(a, b, song)
-                    z.writestr(f"{name}/{name}_long.wav", _wav_bytes(la, lb, bits))
+                    z.writestr(f"{name}/{name}_long.wav", wav(la, lb, loop=True))
                     report[f"{name}_long"] = _stats(la, lb, T.bpm)
                 if opt.get("album") and not (song.get("song") or {}).get("sections"):
                     aa, ab = _album(a, b, song)
-                    z.writestr(f"{name}/{name}_album.wav", _wav_bytes(aa, ab, bits))
+                    z.writestr(f"{name}/{name}_album.wav", wav(aa, ab))
                     report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
         if mode == "song" and opt.get("album"):
             aa, ab = _album(L, R, song)
-            z.writestr(f"{name}/{name}_album.wav", _wav_bytes(aa, ab, bits))
+            z.writestr(f"{name}/{name}_album.wav", wav(aa, ab))
             report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
     if opt.get("album") and not opt.get("song") and (song.get("song") or {}).get("sections"):
         T, kw, _ = build(song, "song")
         if T.buses:
             a, b = _render_T(T, kw)
             aa, ab = _album(a, b, song)
-            z.writestr(f"{name}/{name}_album.wav", _wav_bytes(aa, ab, bits))
+            z.writestr(f"{name}/{name}_album.wav", wav(aa, ab))
             report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
     if opt.get("sfx"):
         for sx in song.get("sfx", []):
-            r = render_sfx(song, sx["id"])
-            f = f"sfx_{_slug(sx.get('name', sx['id']))}.wav"
-            z.writestr(f"{name}/sfx/{f}", _wav_bytes(r["L"], r["R"], bits))
-            manifest["sfx"][_slug(sx.get("name", sx["id"]))] = f"sfx/{f}"
+            slug = _slug(sx.get("name", sx["id"]))
+            count = max(1, min(16, int(sx.get("set", 1) or 1)))
+            files = []
+            for i in range(count):
+                r = render_sfx(song, sx["id"], i)
+                f = f"sfx_{slug}.wav" if count == 1 else f"sfx_{slug}_{i + 1:02d}.wav"
+                z.writestr(f"{name}/sfx/{f}", wav(r["L"], r["R"], mono=mono_sfx))
+                files.append(f"sfx/{f}")
+            # one file: its path; a variation set: the list (the Godot script picks one at random)
+            manifest["sfx"][slug] = files[0] if count == 1 else files
     manifest["cues"] = {k: dict(v, file=f"cues/{v['file']}") for k, v in cue_files.items()}
     if opt.get("godot"):
         for tag, t in manifest["tracks"].items():
@@ -1211,8 +1335,9 @@ def export(song_json, options_json):
                 z.writestr(f"{name}/godot/music/{f}", z.read(f"{name}/layers/{f.split('/')[-1]}"))
         for k, v in cue_files.items():
             z.writestr(f"{name}/godot/music/cues/{v['file']}", z.read(f"{name}/cues/{v['file']}"))
-        for k, f in manifest["sfx"].items():
-            z.writestr(f"{name}/godot/music/{f}", z.read(f"{name}/{f}"))
+        for k, fs in manifest["sfx"].items():
+            for f in ([fs] if isinstance(fs, str) else fs):
+                z.writestr(f"{name}/godot/music/{f}", z.read(f"{name}/{f}"))
         z.writestr(f"{name}/godot/music/oddpixel_music.json", json.dumps(manifest, indent=2))
         import os, sys
         here = os.path.dirname(os.path.abspath(__file__))

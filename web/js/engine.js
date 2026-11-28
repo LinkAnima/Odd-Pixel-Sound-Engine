@@ -12,7 +12,7 @@
     const id = ++seq;
     pending.set(id, { resolve, reject, cmd });
     A.engineBusy++;
-    worker.postMessage({ id, cmd, args: args.map((a) => (typeof a === "object" && a !== null ? JSON.stringify(a) : a)) });
+    worker.postMessage({ id, cmd, args: args.map((a) => (typeof a === "object" && a !== null && !ArrayBuffer.isView(a) ? JSON.stringify(a) : a)) });
   });
 
   // Published, the worker starts from a blob: a blob worker runs under the page's own security rules, while a

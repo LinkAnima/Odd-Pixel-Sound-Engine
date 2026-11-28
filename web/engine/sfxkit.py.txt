@@ -75,7 +75,8 @@ def reverb(x, sec=0.8, mix=0.25, damp=6000):
     for ch_seed in range(1):
         ir = filt(rng.standard_normal(m) * np.exp(-tt * 6.9 / sec), "low", damp)
         ir /= np.sqrt((ir ** 2).sum())
-        wet = np.convolve(x, ir)[: len(out)]
+        from scipy.signal import fftconvolve  # same result as np.convolve, far faster on long sounds
+        wet = fftconvolve(x, ir)[: len(out)]
         out[: len(wet)] += wet * mix
     return out
 
