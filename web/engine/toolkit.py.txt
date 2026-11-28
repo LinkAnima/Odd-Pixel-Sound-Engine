@@ -131,9 +131,10 @@ class Break:
             x[-f:] *= np.linspace(1, 0, f)
         return x
 
-    def play(self, bar, seq, g=1.0, bus="breaks", pan=0.0):
+    def play(self, bar, seq, g=1.0, bus="breaks", pan=0.0, spb=16):
         """seq: 16 entries; int = slice index, None = rest,
-        tuple (idx, pitch, rev) for mangled slices."""
+        tuple (idx, pitch, rev) for mangled slices. spb: steps in a bar (the sequence is cut or wrapped to fit)."""
+        seq = [seq[i % len(seq)] for i in range(spb)] if spb != len(seq) else seq
         for i, s in enumerate(seq):
             if s is None:
                 continue
@@ -142,9 +143,9 @@ class Break:
             else:
                 s = tuple(s)
                 idx, pitch, rev = s[0], (s[1] if len(s) > 1 else 1.0), (s[2] if len(s) > 2 else False)
-            self.T.add(bus, self.slice(idx, pitch, rev), bar * 16 + i, g, pan)
+            self.T.add(bus, self.slice(idx, pitch, rev), bar * spb + i, g, pan)
             if idx % 32 in self.kick_steps and pitch >= 0.9 and not rev:
-                self.T.kicks.append(self.T.smp(bar * 16 + i))
+                self.T.kicks.append(self.T.smp(bar * spb + i))
 
     # sequence helpers
     @staticmethod

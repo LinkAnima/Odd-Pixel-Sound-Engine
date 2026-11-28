@@ -28,14 +28,14 @@
     if (kind === "empty") c = { id: A.uid(), name: names.empty, bars: 1, quantize: "beat", parts: [] };
     else {
       // start from the main loop's own sounds so the cue belongs to this track, cut to the cue length
-      const bars = kind === "sting" ? 1 : 2, steps = bars * 16, src = A.song.parts.filter((p) => !p.mute && (kind !== "sting" || p.layer !== "rhythm" || p.kind === "drums"));
+      const bars = kind === "sting" ? 1 : 2, steps = bars * A.spb(), src = A.song.parts.filter((p) => !p.mute && (kind !== "sting" || p.layer !== "rhythm" || p.kind === "drums"));
       const parts = src.map((p) => {
         const q = A.clone(p); q.id = A.uid(); delete q.alt; q.auto = []; q.solo = false;
         if (q.rows) q.rows.forEach((r) => { r.pattern = (r.pattern.slice(0, steps) + ".".repeat(steps)).slice(0, steps); });
         if (q.notes) q.notes = q.notes.filter((x) => x[0] < steps).map((x) => { const y = x.slice(); y[1] = Math.min(y[1], steps - y[0]); return y; });
         if (q.bars_mode) q.bars_mode = q.bars_mode.slice(0, bars);
         if (kind === "lose" && q.notes) q.notes = q.notes.map((x) => { const y = x.slice(); y[2] -= 1; return y; });   // a semitone down: deflated
-        if (kind === "win" && q.notes) q.notes = q.notes.map((x) => { const y = x.slice(); y[2] += x[0] >= 16 ? 12 : 0; return y; }); // lifts on the second bar
+        if (kind === "win" && q.notes) q.notes = q.notes.map((x) => { const y = x.slice(); y[2] += x[0] >= A.spb() ? 12 : 0; return y; }); // lifts on the second bar
         return q;
       });
       c = { id: A.uid(), name: names[kind], bars, quantize: kind === "sting" ? "beat" : "bar", parts };

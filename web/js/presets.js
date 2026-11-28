@@ -43,9 +43,12 @@
     }
     return d;
   }
-  function fitPart(d) { // a part preset into this project's loop length
+  function fitPart(d, srcSpb) { // a part preset into this project's loop length and time signature
     const p = A.clone(d); p.id = A.uid(); p.auto = [];
-    const n = A.ctxBars() * 16;
+    const spb = A.spb(), src = srcSpb || 16;
+    if (src !== spb) { if (p.notes) p.notes = A.fitSteps(p.notes, src, spb);
+      if (p.rows) p.rows = p.rows.map((r) => Object.assign({}, r, { pattern: r.pattern ? A.fitPattern(r.pattern, src, spb, Math.ceil(r.pattern.length / src)) : "" })); }
+    const n = A.ctxBars() * A.spb();
     if (p.rows) p.rows = p.rows.map((r) => { let pat = r.pattern || ""; if (!pat) pat = ".".repeat(n); else while (pat.length < n) pat += pat; return Object.assign({}, r, { pattern: pat.slice(0, n) }); });
     if (p.notes) p.notes = p.notes.filter((x) => x[0] < n);
     if (p.bars_mode) p.bars_mode = Array.from({ length: A.ctxBars() }, (_, i) => p.bars_mode[i % p.bars_mode.length] || "straight");
@@ -65,8 +68,10 @@
     const hasContent = (p.notes && p.notes.length) || (p.rows && p.rows.some((r) => /[^.]/.test(r.pattern || "")));
     const r = await askName("Save “" + p.name + "” as a preset", p.name, hasContent ? '<label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="presetContent"> Include the notes / pattern (otherwise just the instrument)</label>' : "");
     if (!r) return;
-    try { await save({ id: A.uid(), kind: "part", name: r.name, created: Date.now(), info: p.kind + (p.voice ? " · " + p.voice : ""), data: partData(p, r.withContent) }); A.toast("Saved preset “" + r.name + "”."); }
-    catch (e) { A.toast("Couldn't save the preset: " + e.message); }
+    try { const pr = { id: A.uid(), kind: "part", name: r.name, created: Date.now(), spb: A.spb(), info: p.kind + (p.voice ? " · " + p.voice : ""), data: partData(p, r.withContent) };
+      if (!A.DESK) { const m = await A.packMedia({ id: A.song.id, parts: [pr.data] }); if (Object.keys(m).length) pr.media = m; } // desktop: the app adds them
+      await save(pr); A.toast("Saved preset “" + r.name + "”."); }
+    catch (e) { A.toast("Couldn't save the preset: " + String(e.message || e).slice(0, 160)); }
   };
 
   A.saveSfxPreset = async (s) => {
@@ -102,7 +107,8 @@
 
   A.usePartPreset = async () => {
     const p = await A.pickPreset("part"); if (!p) return null;
-    const part = fitPart(p.data); A.edit(() => { A.ctxParts().push(part); }); A.toast("Added “" + p.name + "”."); return part;
+    if (p.media) { try { await A.unpackMedia(A.song, p.media); } catch (e) { A.toast("Couldn't add the preset's recordings: " + e.message); return null; } }
+    const part = fitPart(p.data, p.spb); A.edit(() => { A.ctxParts().push(part); }); A.toast("Added “" + p.name + "”."); return part;
   };
 
   A.useSfxPreset = async () => {

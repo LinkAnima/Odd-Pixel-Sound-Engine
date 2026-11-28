@@ -11,7 +11,7 @@
     $("#transitions").checked = A.song.song.transitions !== false;
     const cols = "200px " + secs.map((s) => "minmax(" + Math.max(96, Math.min(220, s.bars * 18)) + "px," + s.bars + "fr)").join(" ");
     let h = '<div class="songgrid" style="grid-template-columns:' + cols + '"><div class="shead"><span class="lab">Part</span><small class="lab" style="font-size:10px">' + totalBars() + " bars · " +
-      A.fmtTime(totalBars() * 240 / A.song.bpm) + "</small></div>";
+      A.fmtTime(totalBars() * A.barSec()) + "</small></div>";
     secs.forEach((s, i) => {
       h += '<div class="shead"><input type="text" value="' + esc(s.name) + '" data-sname="' + i + '" aria-label="Section name">' +
         '<div class="r"><select data-sbars="' + i + '" aria-label="Bars">' + [1, 2, 4, 8, 12, 16, 24, 32].map((b) => "<option" + (b === +s.bars ? " selected" : "") + ">" + b + "</option>").join("") +
@@ -49,12 +49,12 @@
     $("#songStats").innerHTML = A.au.songStats ? A.statsHTML(A.au.songStats, false) + (A.au.songStale ? '<div><span class="lab">Note</span><b>Edited since render</b></div>' : "")
       : '<div><span class="lab">Song</span><b>' + (A.engineReady ? "Not rendered yet" : "Engine loading") + "</b></div>";
     // section markers above the waveform: click one to play from there
-    const m = $("#songMarks"); if (!m) return; const tb = totalBars(); const dur = A.au.songBuf ? A.au.songBuf.duration : tb * 240 / A.song.bpm; let acc = 0;
+    const m = $("#songMarks"); if (!m) return; const tb = totalBars(); const dur = A.au.songBuf ? A.au.songBuf.duration : tb * A.barSec(); let acc = 0;
     const html = tb ? A.song.song.sections.map((s, i) => { const t = secTime(acc); acc += +s.bars;
       return '<button class="mk' + (A.ui.songLoop === i ? " on" : "") + '" data-sjump="' + i + '" style="left:' + (t / dur * 100) + '%" title="Play from ' + esc(s.name) + '">' + (A.ui.songLoop === i ? "⟳ " : "") + esc(s.name) + "</button>"; }).join("") : "";
     if (m._html !== html) { m._html = html; m.innerHTML = html; } // only when it changes: this runs every frame while playing
   }
-  const secTime = (bars) => (bars * 240) / A.song.bpm;
+  const secTime = (bars) => bars * A.barSec();
   function secRange(i) { let a = 0; const secs = A.song.song.sections; for (let k = 0; k < i; k++) a += +secs[k].bars; return [secTime(a), secTime(a + +secs[i].bars)]; }
   // play the song from `at` seconds (or the start), looping the chosen section if there is one
   A.songPlay = async (at) => {
@@ -104,7 +104,7 @@
         if (A.au.playing === "song") A.songPlay(A.ui.songLoop == null ? A.posSec() : null); return; }
       const jp = t.closest("[data-sjump]"); if (jp) { const i = +jp.dataset.sjump; if (A.ui.songLoop != null && A.ui.songLoop !== i) A.ui.songLoop = null; A.songPlay(secRange(i)[0]); A.renderSongView(); return; }
       if (t.closest("#songWave")) { const r = t.closest("#songWave").getBoundingClientRect(), f = (e.clientX - r.left) / r.width;
-        const dur = A.au.songBuf ? A.au.songBuf.duration : totalBars() * 240 / A.song.bpm, at = Math.max(0, f) * dur;
+        const dur = A.au.songBuf ? A.au.songBuf.duration : totalBars() * A.barSec(), at = Math.max(0, f) * dur;
         if (A.ui.songLoop != null) { const [a, b] = secRange(A.ui.songLoop); if (at < a || at >= b) { A.ui.songLoop = null; A.renderSongView(); } }
         A.songPlay(at); return; }
       if (t.closest("#songPlay")) { if (A.au.playing === "song" && !A.au.songStale) { A.stop(); return; } A.renderSongAudio(true); return; }

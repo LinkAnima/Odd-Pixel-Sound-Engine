@@ -31,8 +31,9 @@
       const f = e.target.files[0]; e.target.value = ""; if (!f) return;
       if (/\.midi?$/i.test(f.name)) {   // a MIDI file on the projects page becomes a new project
         try { const m = A.parseMidi(await f.arrayBuffer()); const s = A.blankSong(f.name.replace(/\.midi?$/i, "")); s.parts = [];
-          if (m.bpm) s.bpm = A.clamp(m.bpm, 40, 220); const probe = A.midiToParts(m, 16); s.bars = [1, 2, 4, 8, 16].find((b) => b >= probe.neededBars) || 16;
-          s.parts = A.midiToParts(m, s.bars).parts; A.normalize(s); A.openSong(s); A.go("studio"); A.toast("Imported " + s.parts.length + " parts from " + f.name, 5000); }
+          if (m.bpm) s.bpm = A.clamp(m.bpm, 40, 220); if (m.meter && A.METERS[m.meter]) s.meter = m.meter; const spb = A.METERS[s.meter || "4/4"][0];
+          const probe = A.midiToParts(m, 16, spb); s.bars = [1, 2, 4, 8, 16].find((b) => b >= probe.neededBars) || 16;
+          s.parts = A.midiToParts(m, s.bars, spb).parts; A.normalize(s); A.openSong(s); A.go("studio"); A.toast("Imported " + s.parts.length + " parts from " + f.name, 5000); }
         catch (err) { A.toast("Couldn't read that MIDI file: " + err.message); } return;
       }
       try { const s = JSON.parse(await f.text()); if (!s.parts || !s.bpm) throw new Error("not a project file");

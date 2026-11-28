@@ -7,7 +7,13 @@
   A.engineReady = false;
   A.engineBusy = 0;
 
-  A.call = (cmd, ...args) => new Promise((resolve, reject) => {
+  // renders that may play your recordings: the browser's engine gets them from this browser's storage first
+  const MEDIA_CMDS = new Set(["render", "render_cue", "render_sfx", "audition", "export", "export_as"]);
+  A.call = async (cmd, ...args) => {
+    if (!A.DESK && MEDIA_CMDS.has(cmd) && args[0] && A.ensureMedia) await A.ensureMedia(typeof args[0] === "string" ? JSON.parse(args[0]) : args[0]);
+    return callRaw(cmd, ...args);
+  };
+  const callRaw = (cmd, ...args) => new Promise((resolve, reject) => {
     if (!worker) { reject(new Error("engine not started")); return; }
     const id = ++seq;
     pending.set(id, { resolve, reject, cmd });

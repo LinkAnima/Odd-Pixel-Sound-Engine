@@ -1,6 +1,6 @@
-# Odd Pixel Sound Engine
+# Odd Pixel Sound Engine 7
 
-A synth music engine for games and albums: every sound is synthesised, and every project starts from a clean slate.
+A music and sound engine for games and albums: synthesised sounds and your own recordings, and every project starts from a clean slate.
 The same interface and the same engine run in two places:
 
 - **Desktop app** (Windows, Mac, Linux): a normal app with its own window, menus and icon. The Python engine runs
@@ -24,6 +24,10 @@ The same interface and the same engine run in two places:
     gain-reduction meter, and the master limiter's ceiling is adjustable, with its own gain-reduction meter.
   - **Markers and tempo**: song WAVs carry their sections as named markers and the tempo (ACID chunk), which
     DAWs, Wwise and FMOD read on import.
+  - **Time signatures**: 4/4, 3/4, 2/4, 5/4, 6/8, 7/8 and 12/8. Grids, ideas, the metronome, exports (MIDI, WAV
+    tempo, Godot, Unity and Unreal) all follow it; changing it fits the existing patterns into the new bars.
+  - **Your recordings in the music**: an Audio part plays a recording as a loop, stretched to the tempo (keeping its
+    pitch) or sped up like tape, trimmed and pitched; drum rows can play a recording too (vocal chops, foley hits).
   - **Bit depth and dither**: 16-bit, 24-bit or 32-bit float, with TPDF dither on by default when reducing to
     16 or 24 bits.
   - **UCS naming**: pick a Universal Category System category for each sound; files are named
@@ -54,7 +58,7 @@ These warnings appear because the app isn't code-signed with a paid developer ce
 GitHub builds and tests the apps every time you push to `main` (see the **Actions** tab). To publish a release:
 
 1. Go to **Releases › Draft a new release**.
-2. Under **Choose a tag**, type a new version such as `v6.6.1` and pick **Create new tag**.
+2. Under **Choose a tag**, type a new version such as `v7.0.1` and pick **Create new tag**.
 3. Click **Publish release**. About 15 minutes later, the installers are attached to it.
 
 Before each build is published, GitHub tests the engine on its own (render, then export every format and the game engine packs) and the

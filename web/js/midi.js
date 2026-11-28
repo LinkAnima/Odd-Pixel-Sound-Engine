@@ -11,7 +11,7 @@
     if (d.byteLength < 14 || str(4) !== "MThd") throw new Error("not a MIDI file");
     const hl = u32(); const fmt = u16(), ntr = u16(), div = u16(); p += hl - 6;
     if (div & 0x8000) throw new Error("SMPTE-timed MIDI files aren't supported");
-    let tempo = 500000; const tracks = [];
+    let tempo = 500000, meter = null; const tracks = [];
     try {
     for (let t = 0; t < ntr && p < d.byteLength; t++) {
       if (str(4) !== "MTrk") break; const len = u32(); const end = p + len;
@@ -20,6 +20,7 @@
         tick += vlq(); const b = d.getUint8(p);
         if (b === 0xff) { p++; const mt = d.getUint8(p++); const ml = vlq();   // meta events leave running status alone
           if (mt === 0x51 && ml === 3) tempo = (d.getUint8(p) << 16) | (d.getUint8(p + 1) << 8) | d.getUint8(p + 2);
+          if (mt === 0x58 && ml >= 2 && meter === null) meter = d.getUint8(p) + "/" + Math.pow(2, d.getUint8(p + 1));
           if (mt === 0x03) { name = ""; for (let i = 0; i < ml; i++) name += String.fromCharCode(d.getUint8(p + i)); }
           p += ml; continue; }
         if (b === 0xf0 || b === 0xf7) { p++; p += vlq(); continue; }
@@ -37,15 +38,15 @@
       if (!(e instanceof RangeError)) throw e;
       if (!tracks.length) throw new Error("the file is damaged or cut short");   // keep whatever tracks did read
     }
-    return { format: fmt, division: div, bpm: Math.round(60000000 / tempo), tracks };
+    return { format: fmt, division: div, bpm: Math.round(60000000 / tempo), meter, tracks };
   };
 
   const GM_DRUMS = { 35: "kick", 36: "kick", 37: "rim", 38: "snare", 40: "snare", 39: "clap", 42: "hat", 44: "hat", 46: "ohat",
     49: "crash", 57: "crash", 51: "ride", 59: "ride", 41: "tom", 43: "tom", 45: "tom", 47: "tom", 48: "tom", 50: "tom", 56: "metal", 70: "shaker", 62: "conga_hi", 63: "conga_hi", 64: "conga_lo" };
 
-  // Turn a parsed MIDI file into new parts (16th-note grid, wrapped into the loop length).
-  A.midiToParts = (m, bars) => {
-    const steps = bars * 16, per = m.division / 4, parts = [];
+  // Turn a parsed MIDI file into new parts (16th-note grid, wrapped into the loop length). spb: steps in a bar.
+  A.midiToParts = (m, bars, spb = 16) => {
+    const steps = bars * spb, per = m.division / 4, parts = [];
     let longest = 0;
     m.tracks.forEach((t, ti) => {
       const drums = t.notes.every((n) => n.ch === 9);
@@ -66,7 +67,7 @@
       parts.push({ id: A.uid(), name: t.name || "MIDI " + (ti + 1), kind: "notes", gain: 0.75,
         voice: avg < 50 ? "fm_bass" : poly ? "warm_pad" : "pluck", layer: avg < 50 ? "bass" : poly ? "harmony" : "lead", params: {}, notes });
     });
-    return { parts, neededBars: Math.ceil(longest / 16) };
+    return { parts, neededBars: Math.ceil(longest / spb) };
   };
 
   // ---------------------------------------------------------------- MIDI keyboard (Web MIDI, where the browser allows it)
@@ -88,11 +89,11 @@
     const p = A.part(); if (!p || (p.kind !== "notes" && p.kind !== "line")) return;
     if (type === 0x90 && vel > 0) {
       A.audition(p, note, 0, A.which(p));
-      if (A.midiIn.rec && A.au.playing === "loop") { const steps = A.ctxBars() * 16; A.midiIn.held[note] = { step: Math.round(A.pos() * steps) % steps, vel: vel / 127 }; }
+      if (A.midiIn.rec && A.au.playing === "loop") { const steps = A.ctxBars() * A.spb(); A.midiIn.held[note] = { step: Math.round(A.pos() * steps) % steps, vel: vel / 127 }; }
     } else if (type === 0x80 || (type === 0x90 && vel === 0)) {
       const h = A.midiIn.held[note]; if (!h) return; delete A.midiIn.held[note];
-      const steps = A.ctxBars() * 16; let end = Math.round(A.pos() * steps) % steps; let len = end - h.step; if (len <= 0) len += steps;
-      A.edit(() => { const n = [h.step, Math.max(1, Math.min(len, 16)), note, Math.round(h.vel * 100) / 100]; if (p.kind === "line") n.push(0); A.cur(p).notes.push(n); });
+      const steps = A.ctxBars() * A.spb(); let end = Math.round(A.pos() * steps) % steps; let len = end - h.step; if (len <= 0) len += steps;
+      A.edit(() => { const n = [h.step, Math.max(1, Math.min(len, A.spb())), note, Math.round(h.vel * 100) / 100]; if (p.kind === "line") n.push(0); A.cur(p).notes.push(n); });
     }
   }
 })();

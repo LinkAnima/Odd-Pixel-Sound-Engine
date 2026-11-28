@@ -134,7 +134,7 @@ nav.tabs a small{color:var(--dim);margin-left:6px}
 .pager{display:flex;align-items:center;gap:4px}
 .pager button{min-width:44px;padding:0}
 .scroll{overflow-x:auto}
-.dgrid{display:grid;grid-template-columns:200px repeat(16,minmax(0,1fr));gap:4px;min-width:720px;position:relative}
+.dgrid{display:grid;grid-template-columns:200px repeat(var(--spb,16),minmax(0,1fr));gap:4px;min-width:720px;position:relative}
 .dgrid.heads span{height:12px;align-self:end}
 .cell{height:44px;border:1px solid var(--line);background:var(--surface);padding:0;touch-action:none}
 .cell.beat{background:var(--raise)}
@@ -239,6 +239,7 @@ nav.tabs a small{color:var(--dim);margin-left:6px}
 .ppk{font-size:11px;color:var(--muted)}
 .grcol{position:relative;width:5px;height:100%;background:var(--line);border-radius:2px;overflow:hidden}.grcol i{position:absolute;left:0;right:0;top:0;height:0;background:var(--signal)}
 .grwrap{position:relative;flex:1;height:6px;background:var(--line);border-radius:3px;overflow:hidden;align-self:center}.grwrap i{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--signal)}
+.clipbox{height:180px;border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-bottom:10px}#clipWave{width:100%;height:100%;display:block}
 .compset{display:flex;flex-direction:column;gap:6px;padding:6px 0 10px 10px;border-left:2px solid var(--line);margin:2px 0 6px}.ppk.hot{color:var(--signal)}
 .pmeter{display:block;height:3px;margin-top:6px;background:var(--line);border-radius:2px;overflow:hidden}.pmeter i{display:block;height:100%;width:0;background:var(--ink)}.pmeter i.hot{background:var(--signal)}
 .fader{writing-mode:vertical-lr;direction:rtl;width:32px!important;height:100%;min-height:0!important}
@@ -292,7 +293,7 @@ body.guided{padding-bottom:84px}
 <header class="top">
   <a class="brand" href="#projects" aria-label="Odd Pixel Sound Engine, projects">
     <svg width="28" height="28" viewBox="0 0 128 128" aria-hidden="true"><path d="M0 28 H80 V48 H100 V128 H0 Z" fill="currentColor"/><rect x="108" y="0" width="20" height="20" fill="currentColor"/></svg>
-    <span style="display:flex;flex-direction:column;line-height:1.2"><b>Sound Engine</b><span class="lab" style="font-size:10px">Odd Pixel · v6</span></span>
+    <span style="display:flex;flex-direction:column;line-height:1.2"><b>Sound Engine</b><span class="lab" style="font-size:10px">Odd Pixel · v7</span></span>
   </a>
   <div class="proj" id="projBox">
     <input id="projName" type="text" aria-label="Project name">
@@ -304,6 +305,7 @@ body.guided{padding-bottom:84px}
     <label class="field"><span class="lab" style="font-size:10px">Key</span><select id="keyRoot"></select></label>
     <label class="field"><span class="lab" style="font-size:10px">Mode</span><select id="keyMode"></select></label>
     <label class="field"><span class="lab" style="font-size:10px">Bars</span><select id="bars"><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select></label>
+    <label class="field"><span class="lab" style="font-size:10px">Time</span><select id="meter" title="Time signature"><option>4/4</option><option>3/4</option><option>2/4</option><option>5/4</option><option>6/8</option><option>7/8</option><option>12/8</option></select></label>
     <label class="field" style="min-width:110px"><span class="lab" style="font-size:10px" id="swingLab">Swing</span><input id="swing" type="range" min="0" max="0.4" step="0.01"></label>
     <button class="btn ghost icon" id="undoBtn" aria-label="Undo" title="Undo (Ctrl+Z)"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M6 3 L2 7 L6 11 M2 7 H11 a4.5 4.5 0 0 1 0 9 H8" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
     <button class="btn ghost icon" id="redoBtn" aria-label="Redo" title="Redo (Ctrl+Shift+Z)"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M12 3 L16 7 L12 11 M16 7 H7 a4.5 4.5 0 0 0 0 9 H10" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
@@ -375,7 +377,7 @@ body.guided{padding-bottom:84px}
         <button class="btn dash" data-menu="addPartPop" aria-haspopup="true">+ Add part</button>
         <div class="pop" id="addPartPop">
           <button data-add="drums">Drums</button><button data-add="notes">Instrument</button>
-          <button data-add="line">Bass line</button><button data-add="break">Breakbeat</button><button data-add="midi">Import MIDI file…</button><button data-add="preset">From your presets…</button>
+          <button data-add="line">Bass line</button><button data-add="break">Breakbeat</button><button data-add="audio">Audio: your recording…</button><button data-add="midi">Import MIDI file…</button><button data-add="preset">From your presets…</button>
         </div>
       </div>
       <input type="file" id="midiFile" accept=".mid,.midi,audio/midi" style="display:none">

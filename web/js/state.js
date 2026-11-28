@@ -10,6 +10,7 @@
 
   // ---------------------------------------------------------------- song format (older projects are upgraded here)
   A.normalize = (s) => {
+    if (!A.METERS[s.meter]) s.meter = "4/4";
     s.parts = s.parts || []; s.mix = s.mix || { verb: 2.2, master: "game", lufs: -16 };
     s.song = s.song || { sections: [], transitions: true };
     s.song.sections = s.song.sections || []; s.song.automation = s.song.automation || [];
@@ -30,6 +31,35 @@
 
   // ---------------------------------------------------------------- context: the main loop or a cue
   A.cue = () => (A.ui.ctx === "loop" || !A.song ? null : A.song.cues.find((c) => c.id === A.ui.ctx) || null);
+  // time signatures: steps (16th notes) per bar, and where each counted beat starts (x/8: groups of eighths)
+  A.METERS = { "4/4": [16, [0, 4, 8, 12]], "3/4": [12, [0, 4, 8]], "2/4": [8, [0, 4]], "5/4": [20, [0, 4, 8, 12, 16]],
+    "6/8": [12, [0, 6]], "7/8": [14, [0, 4, 8]], "12/8": [24, [0, 6, 12, 18]] };
+  A.meter = () => (A.song && A.METERS[A.song.meter] ? A.song.meter : "4/4");
+  A.spb = () => A.METERS[A.meter()][0];
+  A.beatsAt = () => A.METERS[A.meter()][1];
+  A.barSec = () => (A.spb() * 15) / (A.song ? +A.song.bpm : 120);
+  // notes / drum patterns from bars of `src` steps into bars of `dst` steps (what changing the time signature does):
+  // a note that starts past the end of a shorter bar goes, one that rings past it is cut at the bar line
+  A.fitSteps = (notes, src, dst) => { if (src === dst) return notes; const out = [];
+    for (const n of notes) { const b = Math.floor(n[0] / src), l = n[0] - b * src; if (l >= dst) continue; const m = n.slice();
+      m[0] = b * dst + l; m[1] = Math.abs(l + n[1] - src) < 1e-6 ? dst - l : Math.min(n[1], dst - l); out.push(m); } return out; };
+  A.fitPattern = (pat, src, dst, bars) => { if (src === dst) return pat; let o = "";
+    for (let b = 0; b < bars; b++) { const bar = ((pat || "").slice(b * src, (b + 1) * src) + ".".repeat(src)).slice(0, src); o += dst <= src ? bar.slice(0, dst) : bar + ".".repeat(dst - src); } return o; };
+  A.setMeter = (m) => {
+    if (!A.METERS[m] || m === A.meter()) return;
+    const src = A.spb(), dst = A.METERS[m][0]; let lost = 0;
+    A.edit((s) => {
+      const fitC = (c, bars) => { if (!c) return; if (c.notes) { const k = A.fitSteps(c.notes, src, dst); lost += c.notes.length - k.length; c.notes = k; }
+        (c.rows || []).forEach((r) => { r.pattern = A.fitPattern(r.pattern, src, dst, bars); }); };
+      const fitPart = (p, bars) => { fitC(p, bars); fitC(p.alt, bars);
+        (p.auto || []).forEach((l) => { l.points = l.points.map((q) => { const b = Math.floor(q[0] / src), x = q[0] - b * src; return [b * dst + Math.min(x, dst - 0.25), q[1]]; }); }); };
+      s.parts.forEach((p) => fitPart(p, s.bars));
+      (s.cues || []).forEach((c) => (c.parts || []).forEach((p) => fitPart(p, Math.ceil(c.bars || 1))));
+      s.meter = m;
+    });
+    A.ui.page = 0;
+    if (lost) A.toast(lost + " note" + (lost > 1 ? "s" : "") + " past the end of the shorter bar " + (lost > 1 ? "were" : "was") + " removed. Undo brings " + (lost > 1 ? "them" : "it") + " back.", 6000);
+  };
   A.ctxParts = () => { const c = A.cue(); return c ? c.parts : (A.song ? A.song.parts : []); };
   A.ctxBars = () => { const c = A.cue(); return c ? Math.max(1, Math.ceil(c.bars)) : (A.song ? A.song.bars : 4); };
   A.part = () => A.ctxParts().find((p) => p.id === A.ui.part) || null;

@@ -42,7 +42,7 @@ def merge(captured, breather=None, fade=0.4):
     T0, kw = captured[0]
     n = T0.n
     P = len(captured)
-    L = core.Track(T0.bpm, T0.bars * P, 0)
+    L = core.Track(T0.bpm, T0.bars * P, 0, 0.0, getattr(T0, "spb", 16))
     L.n = n * P
     L.rng = np.random.default_rng(12345)  # reverb IR only
     names = []
@@ -62,7 +62,7 @@ def merge(captured, breather=None, fade=0.4):
     targets = []
     if breather:
         buses, pi, b0, nb = breather
-        bar_n = int(16 * T0.step * core.SR)
+        bar_n = int(getattr(T0, "spb", 16) * T0.step * core.SR)
         a = pi * n + b0 * bar_n
         b = a + nb * bar_n
         f = int(fade * core.SR)
@@ -89,7 +89,7 @@ def make(name, out_loop, out_album, passes=3, breather=None, fade_bars=8, master
     dur = L.render(loop_path, **kw)
     sr, a, b = studio.read(loop_path)
     x = np.stack([a, b], 1)
-    nb = int(fade_bars * 16 * L.step * sr)
+    nb = int(fade_bars * getattr(L, "spb", 16) * L.step * sr)
     tail = x[:nb].copy() * (np.linspace(1, 0, nb)[:, None] ** 1.5)
     album = np.concatenate([x, tail])
     apath = f"{out_album}/{nm}_album.wav"

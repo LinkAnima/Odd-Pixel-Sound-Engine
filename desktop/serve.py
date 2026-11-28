@@ -26,7 +26,7 @@ import scipy.signal, scipy.io.wavfile, scipy.ndimage  # noqa: F401
 threading.stack_size(32 * 1024 * 1024)
 
 APP = "Odd Pixel Sound Engine"
-VERSION = "6.6.0"
+VERSION = "7.0.0"
 FROZEN = getattr(sys, "frozen", False)
 BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WEB = os.path.join(BASE, "web")
@@ -139,7 +139,7 @@ def engine_call(cmd, args):
     if cmd not in ENGINE_CMDS:
         raise ValueError("unknown command " + str(cmd))
     with ENGINE_LOCK:
-        if cmd in ("render_sfx", "export") and args:
+        if cmd in MEDIA_CMDS and args:
             load_media(args[0])
         t0 = time.perf_counter()
         res = getattr(WEB_ENGINE, cmd)(*args)
@@ -172,6 +172,9 @@ def media_path(pid, mid):
     return os.path.join(project_dir(pid), "media", mid + ".wav")
 
 
+MEDIA_CMDS = ("render", "render_cue", "render_sfx", "audition", "export")  # the ones that may play recordings
+
+
 def load_media(song_json):
     """Put the project's recordings into the engine (once per run): they live in the project's media folder."""
     song = json.loads(song_json) if isinstance(song_json, str) else song_json
@@ -198,6 +201,23 @@ def save_media(pid, mid, data):
     return info
 
 
+def media_names(obj):
+    """{recording id: its name} from anything that uses recordings: a song, a sound effect or a part."""
+    out = {}
+
+    def walk(o):
+        if isinstance(o, dict):
+            if o.get("media") and isinstance(o.get("media"), str):
+                out.setdefault(o["media"], o.get("media_name") or "recording")
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk(obj)
+    return out
+
+
 def export_project_file(song):
     """One .ops.json with the project's recordings inside (base64 WAV), in Documents/.../Project files, so a
     project can move to another computer or to the browser version (Import project)."""
@@ -207,7 +227,7 @@ def export_project_file(song):
     for mid in WEB_ENGINE.media_used(song):
         f = media_path(song.get("id"), mid)
         if os.path.isfile(f):
-            name = next((l.get("media_name") for s_ in song.get("sfx", []) for l in s_.get("layers", []) if l.get("media") == mid), mid)
+            name = media_names(song).get(mid, mid)
             with open(f, "rb") as fh:
                 media[mid] = {"name": name, "wav": base64.b64encode(fh.read()).decode()}
     folder = os.path.join(DATA, "Project files")
@@ -242,16 +262,14 @@ def save_preset(preset, pid=None):
     import base64
     if not isinstance(preset, dict) or preset.get("kind") not in ("sfx", "part") or not ID_OK.match(str(preset.get("id", ""))):
         raise ValueError("bad preset")
-    if preset["kind"] == "sfx" and pid:
+    if pid:  # sound effects, audio parts and drum rows carry the recordings they use
         media = {}
-        for l in preset["data"].get("layers", []):
-            mid = l.get("media") if l.get("type") == "sample" else None
-            if mid and mid not in media:
-                f = media_path(pid, mid)
-                if not os.path.isfile(f):
-                    raise ValueError("the recording \u201c%s\u201d is missing from this project" % (l.get("media_name") or mid))
-                with open(f, "rb") as fh:
-                    media[mid] = {"name": l.get("media_name") or "recording", "wav": base64.b64encode(fh.read()).decode()}
+        for mid, name in media_names(preset["data"]).items():
+            f = media_path(pid, mid)
+            if not os.path.isfile(f):
+                raise ValueError("the recording \u201c%s\u201d is missing from this project" % name)
+            with open(f, "rb") as fh:
+                media[mid] = {"name": name, "wav": base64.b64encode(fh.read()).decode()}
         if media:
             preset["media"] = media
     write_json(os.path.join(PRESETS, preset["id"] + ".json"), preset)
@@ -485,6 +503,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True})
         if path == "/api/presets":
             return self._send(200, list_presets())
+        if path == "/api/media":  # a recording's WAV (for drawing it): /api/media?project=<id>&id=<recording id>
+            from urllib.parse import parse_qs
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                f = media_path(q.get("project", [""])[0], q.get("id", [""])[0])
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            if not os.path.isfile(f):
+                return self._send(404, {"error": "no such recording"})
+            with open(f, "rb") as fh:
+                return self._send(200, fh.read(), "audio/wav")
         if path in ("", "/"):
             path = "/index.html"
         if path == "/worker.js":
@@ -707,6 +736,34 @@ def selftest():
     h, _ = engine_call("render", [json.dumps(cs), "loop"])
     assert h["stats"]["gr"][cs["parts"][0]["id"]]["max"] > 1, h["stats"]["gr"]
     say("song markers, tempo and compressor gain reduction ok")
+    # v7: time signatures, and recordings in music parts (an audio loop, stretched to the tempo, and a drum row)
+    ms = json.loads(json.dumps(song))
+    ms["meter"] = "7/8"
+    for p_ in ms["parts"]:
+        if p_.get("notes"):
+            p_["notes"] = WEB_ENGINE._fit_steps(p_["notes"], 16, 14)
+        for r_ in p_.get("rows") or []:
+            r_["pattern"] = WEB_ENGINE._fit_pattern(r_["pattern"], 16, 14, int(ms["bars"]))
+    t = np.arange(int(3.0 * 48000)) / 48000
+    b = io.BytesIO()
+    wavfile.write(b, 48000, (0.4 * np.sin(2 * np.pi * 440 * t)).astype(np.float32))
+    save_media("selftest", "loop7", b.getvalue())
+    ms["parts"].append({"id": "au", "name": "Audio", "kind": "audio", "media": "loop7", "media_name": "loop", "gain": 0.8,
+                        "fx": [], "auto": [], "send": {}, "clip": {"bars": 2, "fit": "stretch"}})
+    ms["parts"][0]["rows"].append({"sound": "rec", "media": "rec1", "media_name": "hit", "gain": 0.8,
+                                   "pattern": "x" + "." * (14 * int(ms["bars"]) - 1), "rec": {"length": 0.2, "pitch": 3}})
+    WEB_ENGINE.MEDIA.clear()
+    h, _ = engine_call("render", [json.dumps(ms), "loop"])
+    want = int(ms["bars"]) * 14 * 15 / float(ms["bpm"])
+    assert abs(h["stats"]["seconds"] - want) < 0.01 and h["stats"]["seam_ok"], h["stats"]
+    with zipfile.ZipFile(io.BytesIO(engine_call("export", [json.dumps(ms), json.dumps({"loop": True, "midi": True, "godot": True})])[1])) as z:
+        man = json.loads(z.read(next(n for n in z.namelist() if n.endswith("oddpixel_music.json"))))
+        mid = z.read(next(n for n in z.namelist() if n.endswith(".mid")))
+    tr = list(man["tracks"].values())[0]
+    assert tr["beats_per_bar"] == 7 and abs(tr["bar_seconds"] - want / int(ms["bars"])) < 1e-6, tr
+    assert b"\xff\x58\x04\x07\x03" in mid, "MIDI time signature"
+    assert sorted(WEB_ENGINE.media_used(ms)) == ["loop7", "rec1"], WEB_ENGINE.media_used(ms)
+    say("7/8, audio part and recording drum row ok: %.3f s loop" % h["stats"]["seconds"])
     shutil.rmtree(project_dir("selftest"), ignore_errors=True)
     say("selftest passed")
 

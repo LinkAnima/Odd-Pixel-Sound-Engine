@@ -198,15 +198,16 @@ def _vlq(n):
     return bytes(reversed(out))
 
 
-def write_midi(path, notes, bpm, ppq=480, names=None):
-    """notes: [(track_name, start_step, len_steps, midi, velocity_0_1)] -> SMF type 1 (16th step = ppq/4)."""
+def write_midi(path, notes, bpm, ppq=480, names=None, meter=(4, 4)):
+    """notes: [(track_name, start_step, len_steps, midi, velocity_0_1)] -> SMF type 1 (16th step = ppq/4).
+    meter: the time signature (numerator, denominator)."""
     by = {}
     for tr, st, ln, m, v in notes:
         by.setdefault(tr, []).append((st, ln, m, v))
     tpq = ppq // 4
     chunks = []
     tempo = int(round(60_000_000 / bpm))
-    meta = b"\x00\xFF\x51\x03" + tempo.to_bytes(3, "big") + b"\x00\xFF\x58\x04\x04\x02\x18\x08" + b"\x00\xFF\x2F\x00"
+    meta = b"\x00\xFF\x51\x03" + tempo.to_bytes(3, "big") + b"\x00\xFF\x58\x04" + bytes([int(meter[0]), {2: 1, 4: 2, 8: 3, 16: 4}.get(int(meter[1]), 2), 24 if int(meter[1]) == 4 else 12, 8]) + b"\x00\xFF\x2F\x00"
     chunks.append(b"MTrk" + struct.pack(">I", len(meta)) + meta)
     for ch_i, (tr, evs) in enumerate(sorted(by.items())):
         ch = ch_i % 16

@@ -28,7 +28,7 @@ public class OddPixelMusic : MonoBehaviour
     [Serializable] public class Section { public string name; public int bar; }
     [Serializable] public class Track
     {
-        public string name; public float bpm; public int bars; public double beatSeconds; public double barSeconds;
+        public string name; public float bpm; public int bars; public double beatSeconds; public double barSeconds; public int beatsPerBar = 4;
         public double loopSeconds; public string full; public Layer[] layers; public Section[] sections;
     }
     [Serializable] public class CueInfo { public string name; public string file; public string quantize; public double leadInSeconds; }
@@ -174,7 +174,7 @@ public class OddPixelMusic : MonoBehaviour
         var t = TrackInfo(trackName);
         if (t == null) { Debug.LogWarning("OddPixelMusic: unknown track " + trackName); return; }
         double now = AudioSettings.dspTime;
-        double start = current != null && quantizeToBar ? NextBoundary(4) : now + 0.1;
+        double start = current != null && quantizeToBar ? NextBoundary(BeatsPerBar) : now + 0.1;
         StartTrack(t, start);
     }
 
@@ -262,7 +262,10 @@ public class OddPixelMusic : MonoBehaviour
     /// Playback position in seconds inside the playing track.
     public double PositionSeconds() { return current != null ? Position(current, AudioSettings.dspTime) : 0; }
 
-    /// The audio clock time of the next beat (beats = 1) or bar (beats = 4), at least 50 ms ahead.
+    /// Beats in a bar of the playing track: 4 in 4/4, 3 in 3/4, 6 in 6/8 (a beat is an eighth note in x/8).
+    public int BeatsPerBar { get { return current != null && current.track.beatsPerBar > 0 ? current.track.beatsPerBar : 4; } }
+
+    /// The audio clock time of the next beat (beats = 1) or bar (beats = BeatsPerBar), at least 50 ms ahead.
     public double NextBoundary(int beats)
     {
         double now = AudioSettings.dspTime;
@@ -297,9 +300,10 @@ public class OddPixelMusic : MonoBehaviour
             {
                 lastBeat = b;
                 if (Beat != null) Beat(b);
-                if (b % 4 == 0)
+                int bpb = t.beatsPerBar > 0 ? t.beatsPerBar : 4;
+                if (b % bpb == 0)
                 {
-                    if (Bar != null) Bar(b / 4);
+                    if (Bar != null) Bar(b / bpb);
                     string sec = SectionAt((int)Math.Floor(Position(current, now) / t.barSeconds));
                     if (sec != lastSection) { lastSection = sec; if (SectionChanged != null) SectionChanged(sec); }
                 }
@@ -311,7 +315,7 @@ public class OddPixelMusic : MonoBehaviour
         {
             double pos = Position(current, now);
             int bar = (int)Math.Floor(pos / t.barSeconds);
-            double endAt = bar >= holdStart && bar < holdEnd ? now + (holdEnd * t.barSeconds - pos) : NextBoundary(4);
+            double endAt = bar >= holdStart && bar < holdEnd ? now + (holdEnd * t.barSeconds - pos) : NextBoundary(BeatsPerBar);
             if (endAt - now < 0.5) ScheduleJump(holdStart, endAt);
         }
     }
@@ -347,7 +351,7 @@ public class OddPixelMusic : MonoBehaviour
         if (current == null || start < 0) { Debug.LogWarning("OddPixelMusic: no section " + sectionName); return; }
         if (holdStart >= 0 && start != holdStart) ReleaseSection();
         var t = current.track;
-        double now = AudioSettings.dspTime, at = NextBoundary(4);
+        double now = AudioSettings.dspTime, at = NextBoundary(BeatsPerBar);
         if (atSectionEnd)
         {
             double pos = Position(current, now);
@@ -423,7 +427,7 @@ public class OddPixelMusic : MonoBehaviour
     {
         var c = FindCue(cueName);
         if (c == null) { Debug.LogWarning("OddPixelMusic: no cue " + cueName); return; }
-        double at = c.quantize == "none" ? AudioSettings.dspTime + 0.05 : NextBoundary(c.quantize == "bar" ? 4 : 1);
+        double at = c.quantize == "none" ? AudioSettings.dspTime + 0.05 : NextBoundary(c.quantize == "bar" ? BeatsPerBar : 1);
         PlayOneShotAt(c.file, at, musicVolume * Mathf.Pow(10f, volumeDb / 20f), 1f, false);
     }
 

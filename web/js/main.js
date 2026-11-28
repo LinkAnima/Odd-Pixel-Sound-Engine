@@ -25,7 +25,7 @@
     const has = !!A.song;
     $("#projBox").style.display = has ? "" : "none"; $("#transport").style.display = has ? "" : "none";
     if (!has) return;
-    setVal($("#projName"), A.song.name); setVal($("#bpm"), A.song.bpm); setVal($("#keyRoot"), A.song.key.root % 12); setVal($("#bars"), A.song.bars);
+    setVal($("#projName"), A.song.name); setVal($("#bpm"), A.song.bpm); setVal($("#keyRoot"), A.song.key.root % 12); setVal($("#bars"), A.song.bars); setVal($("#meter"), A.meter());
     setVal($("#swing"), A.song.swing || 0); $("#swingLab").textContent = "Swing " + Math.round((A.song.swing || 0) * 100) + "%";
     if (A.cat) { if ($("#keyMode").options.length !== A.cat.modes.length) $("#keyMode").innerHTML = A.cat.modes.map((m) => "<option value=" + m + ">" + m.replace(/_/g, " ") + "</option>").join(""); setVal($("#keyMode"), A.song.key.mode); }
     $("#seedBtn").textContent = "SEED " + String(A.song.seed).slice(-4);
@@ -51,6 +51,7 @@
     });
     $("#keyMode").addEventListener("change", (e) => { A.edit((s) => { s.key.mode = e.target.value; }); A.renderView(); });
     $("#bars").addEventListener("change", (e) => { A.setBars(+e.target.value); A.renderView(); });
+    $("#meter").addEventListener("change", (e) => { A.setMeter(e.target.value); A.renderView(); });
     $("#swing").addEventListener("input", (e) => { $("#swingLab").textContent = "Swing " + Math.round(+e.target.value * 100) + "%"; });
     $("#swing").addEventListener("change", (e) => { A.edit((s) => { s.swing = +e.target.value; }); });
     $("#seedBtn").addEventListener("click", () => { A.edit((s) => { s.seed = A.rseed(); }); renderHeader(); A.toast("New seed: humanising, ghost notes, chops, reverb and sound effects all re-roll. Undo to go back."); });
@@ -109,13 +110,13 @@
     if (v === "studio" && A.song) {
       const part = A.part(); const looping = p === "loop" && !A.cue(); const cueing = A.cue() && p === "cue:" + A.ui.ctx;
       if (looping || cueing) {
-        const steps = A.ctxBars() * 16; const st = f * steps;
-        const vb = part && part.kind === "drums" ? 1 : Math.min(A.ui.zoom, A.ctxBars()); const a = A.ui.page * vb * 16, w = vb * 16;
+        const spb = A.spb(), steps = A.ctxBars() * spb; const st = f * steps;
+        const vb = part && part.kind === "drums" ? 1 : Math.min(A.ui.zoom, A.ctxBars()); const a = A.ui.page * vb * spb, w = vb * spb;
         const ph = $("#ph"); if (ph) { const inView = st >= a && st < a + w; ph.style.display = inView ? "block" : "none"; if (inView) ph.style.left = ((st - a) / w * 100) + "%"; }
         const s = Math.floor(st);
         if (s !== lastStep) { lastStep = s; A.$$("#dgrid .cell.now").forEach((c) => c.classList.remove("now"));
           const odd = $("#odd"); const local = s - a;
-          if (local >= 0 && local < 16) { A.$$('#dgrid .cell[data-s="' + local + '"]').forEach((c) => c.classList.add("now")); if (odd) { odd.style.display = "block"; odd.style.gridColumn = String(local + 2); } }
+          if (local >= 0 && local < spb) { A.$$('#dgrid .cell[data-s="' + local + '"]').forEach((c) => c.classList.add("now")); if (odd) { odd.style.display = "block"; odd.style.gridColumn = String(local + 2); } }
           else if (odd) odd.style.display = "none"; }
         A.drawWave($("#loopWave"), A.au.buf, f);
         if (looping) A.$$("#insp [data-gr]").forEach((e) => { e.style.width = (A.grLevel(A.au.stats, e.dataset.gr, f) * 100).toFixed(1) + "%"; });

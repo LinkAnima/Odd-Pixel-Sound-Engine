@@ -37,14 +37,24 @@
   }
 
   // File -> { bytes (WAV), seconds, trimmed }
-  A.decodeRecording = async (file) => {
+  A.decodeRecording = async (file, maxSeconds = MAX_SECONDS) => {
     if (file.size > 200 * 1024 * 1024) throw new Error("That file is over 200 MB.");
     let audio;
     try { audio = await A.ctx().decodeAudioData(await file.arrayBuffer()); } // decoded straight to 44.1 kHz
     catch (e) { throw new Error("Couldn't read “" + file.name + "” as audio. Try WAV, FLAC, OGG or MP3."); }
-    const n = Math.min(audio.length, Math.round(MAX_SECONDS * audio.sampleRate)), out = new Float32Array(n);
+    const n = Math.min(audio.length, Math.round(maxSeconds * audio.sampleRate)), out = new Float32Array(n);
     for (let c = 0; c < audio.numberOfChannels; c++) { const d = audio.getChannelData(c); for (let i = 0; i < n; i++) out[i] += d[i] / audio.numberOfChannels; }
     return { bytes: wavFloatMono(out, audio.sampleRate), seconds: n / audio.sampleRate, trimmed: audio.length > n };
+  };
+
+  // A recording of this project as an AudioBuffer (for drawing it), or null
+  const bufCache = new Map();
+  A.recordingBuffer = async (mid) => {
+    const key = A.song.id + "/" + mid; if (bufCache.has(key)) return bufCache.get(key);
+    let ab = null;
+    if (A.DESK) { const r = await fetch("api/media?project=" + encodeURIComponent(A.song.id) + "&id=" + encodeURIComponent(mid)); if (r.ok) ab = await r.arrayBuffer(); }
+    else { const b = await idbGet(key).catch(() => null); if (b) ab = b.slice(0); }
+    const buf = ab ? await A.ctx().decodeAudioData(ab).catch(() => null) : null; bufCache.set(key, buf); return buf;
   };
 
   // Store a recording for the current project and give it to the engine. Returns its id.
@@ -64,7 +74,11 @@
   // ---------------------------------------------------------------- project files that carry their recordings
   const toB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); return btoa(s); };
   const fromB64 = (b64) => { const s = atob(b64), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; };
-  const usedMedia = (song) => { const m = new Map(); for (const s of song.sfx || []) for (const l of s.layers || []) if (l.type === "sample" && l.media) m.set(l.media, l.media_name || "recording"); return m; };
+  // every recording something uses: sound-effect layers, audio parts, drum rows (in the loop, B patterns and cues)
+  const usedMedia = (obj) => { const m = new Map();
+    const walk = (o) => { if (Array.isArray(o)) o.forEach(walk); else if (o && typeof o === "object") { if (typeof o.media === "string" && o.media) m.set(o.media, o.media_name || "recording"); Object.values(o).forEach(walk); } };
+    walk(obj); return m; };
+  A.usedMedia = usedMedia;
 
   // { id: { name, wav: base64 } } for the recordings a project uses (browser; the desktop server packs its own)
   A.packMedia = async (song) => {
@@ -97,8 +111,7 @@
   // (The desktop engine loads them from the project folder itself.)
   A.ensureMedia = async (song) => {
     if (A.DESK || !song) return;
-    const used = new Map();
-    for (const s of song.sfx || []) for (const l of s.layers || []) if (l.type === "sample" && l.media) used.set(l.media, l.media_name || "recording");
+    const used = usedMedia({ sfx: song.sfx, parts: song.parts, cues: song.cues });
     if (!used.size) return;
     if (!listed) { try { JSON.parse((await A.call("media_list")).text).forEach((m) => loaded.add(m)); } catch (e) {} listed = true; }
     for (const [mid, name] of used) {

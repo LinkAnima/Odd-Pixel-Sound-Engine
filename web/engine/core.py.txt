@@ -160,11 +160,12 @@ def fold(x, amt=2.0):  # wavefolder for gnarly basses
 # ------------------------------------------------------------------ track / mix
 
 class Track:
-    def __init__(self, bpm, bars, seed, swing=0.0):
+    def __init__(self, bpm, bars, seed, swing=0.0, spb=16):
         self.bpm = bpm
         self.bars = bars
+        self.spb = int(spb)  # steps (16th notes) per bar: 16 in 4/4, 12 in 3/4 or 6/8, 14 in 7/8 ...
         self.step = 60 / bpm / 4
-        self.n = int(round(bars * 16 * self.step * SR))
+        self.n = int(round(bars * self.spb * self.step * SR))
         self.rng = np.random.default_rng(seed)
         self.buses = {}
         self.kicks = []
@@ -289,7 +290,7 @@ class Track:
 
     def bar_sample(self, bar):
         """Sample index of the start of a bar (handy for slicing renders and for Godot sync)."""
-        return int(round(bar * 16 * self.step * SR))
+        return int(round(bar * getattr(self, "spb", 16) * self.step * SR))
 
     # --- continuous mono line: list of (step, len, midi, accent, slide) ---
     def line(self, notes, shape="saw", detune=0.0, sub=0.0, glide=0.03, a=0.003, r=0.02,

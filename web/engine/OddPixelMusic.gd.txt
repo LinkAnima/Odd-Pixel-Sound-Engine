@@ -218,8 +218,17 @@ func beat_seconds() -> float:
 	return float(track_info().get("beat_seconds", 0.5))
 
 
+## Beats in a bar: 4 in 4/4, 3 in 3/4, 6 in 6/8 (a beat is an eighth note in x/8 time).
+func beats_per_bar() -> int:
+	return int(track_info().get("beats_per_bar", 4))
+
+
+func bar_seconds() -> float:
+	return float(track_info().get("bar_seconds", beat_seconds() * beats_per_bar()))
+
+
 func time_to_next(unit := "beat") -> float:
-	var u := beat_seconds() * (4.0 if unit == "bar" else 1.0)
+	var u := bar_seconds() if unit == "bar" else beat_seconds()
 	if unit == "none" or current == "":
 		return 0.0
 	var r := u - fmod(position(), u)
@@ -236,15 +245,16 @@ func _process(_delta: float) -> void:
 	_jumped = false
 	_last_pos = pos
 	var info := track_info()
-	var beats_per_loop := int(info.get("bars", 1)) * 4
+	var bpb := beats_per_bar()
+	var beats_per_loop := int(info.get("bars", 1)) * bpb
 	var b := _loops * beats_per_loop + int(floor(pos / beat_seconds())) + _beat_shift
 	if b != _last_beat:
 		_last_beat = b
 		beat.emit(b)
-		if b % 4 == 0:
-			var bar_i := int(b / 4.0)
+		if b % bpb == 0:
+			var bar_i := int(b / float(bpb))
 			bar.emit(bar_i)
-			var sec := _section_at(int(floor(pos / (beat_seconds() * 4.0))) % int(info.get("bars", 1)))
+			var sec := _section_at(int(floor(pos / bar_seconds())) % int(info.get("bars", 1)))
 			if sec != _last_section:
 				_last_section = sec
 				section_changed.emit(sec)
@@ -314,7 +324,7 @@ func _section_end(bar_in_track: int) -> int:
 
 
 func _bar_in_track() -> int:
-	var bar_s := beat_seconds() * 4.0
+	var bar_s := bar_seconds()
 	return int(floor(_players[_active].get_playback_position() / bar_s)) if bar_s > 0.0 else 0
 
 
@@ -323,7 +333,7 @@ func _section_jumps() -> void:
 	var p := _players[_active]
 	if not p.playing:
 		return
-	var bar_s := beat_seconds() * 4.0
+	var bar_s := bar_seconds()
 	var raw := p.get_playback_position()
 	var bar_now := int(floor(raw / bar_s))
 	if bar_now == _raw_bar:
@@ -338,7 +348,7 @@ func _section_jumps() -> void:
 	if target < 0 or target == bar_now:
 		return
 	var overshoot := raw - bar_now * bar_s  # time since the bar line: keeps the beat grid exact
-	_beat_shift -= (target - bar_now) * 4
+	_beat_shift -= (target - bar_now) * beats_per_bar()
 	_jumped = true
 	_raw_bar = target
 	var vol := p.volume_db

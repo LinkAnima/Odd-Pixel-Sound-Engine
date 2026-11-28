@@ -14,19 +14,21 @@
     return (bufs = { hi: make(1760, 0.9), lo: make(1320, 0.6) });
   }
   function tick(at, accent) { const c = A.ctx(), s = c.createBufferSource(); s.buffer = clicks()[accent ? "hi" : "lo"]; s.connect(out); s.start(at); }
-  const beatLen = () => 60 / (+A.song.bpm || 120);
-
+  // clicks fall on the counted beats of the time signature: quarter notes in x/4, the groups of eighths in x/8
+  // (6/8: two, 7/8: 2+2+3), with the first beat of each bar accented
   function schedule() {
     const p = A.au.playing; if (!on || !A.song || !p || !(p === "loop" || p === "song" || p.startsWith("cue:"))) return;
     const c = A.ctx(), now = c.currentTime, pos = A.posSec(); if (pos < 0) return;
-    const bl = beatLen(), d = A.au.buf.duration, reg = A.au.region;
     if (now < countUntil) return; // the count-in is still clicking
-    let k = Math.ceil(pos / bl - 1e-6), tNext = k * bl;
+    const step = 15 / (+A.song.bpm || 120), barLen = A.spb() * step, groups = A.beatsAt(), d = A.au.buf.duration, reg = A.au.region;
     const end = reg ? reg[1] : A.au.loopPlay ? d : Infinity;
-    if (tNext >= end - 1e-4) { tNext = end; k = Math.round((reg ? reg[0] : 0) / bl); } // wraps to the loop's start
+    let tNext = Infinity, accent = false;
+    for (let kb = Math.floor(pos / barLen); kb <= Math.floor(pos / barLen) + 1 && tNext === Infinity; kb++)
+      for (const g of groups) { const t = kb * barLen + g * step; if (t >= pos - 1e-4) { tNext = t; accent = g === 0; break; } }
+    if (tNext >= end - 1e-4) { tNext = end; accent = true; } // wraps to the loop's start: a bar line
     const at = now + (tNext - pos);
-    if (at - now > LOOK || at <= last + bl * 0.5) return;
-    last = at; tick(at, ((k % 4) + 4) % 4 === 0);
+    if (at - now > LOOK || at <= last + step) return;
+    last = at; tick(at, accent);
   }
   function run() { clearInterval(timer); timer = on ? setInterval(schedule, 25) : 0; }
   function render() { const b = $("#clickBtn"); if (!b) return; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }
@@ -34,11 +36,11 @@
   A.toggleClick = (v) => { on = v === undefined ? !on : v; A.store.set("ops.click", on); last = -1; clicks(); run(); render(); };
   // count in one bar, then start the loop exactly on the next downbeat (used when recording from stop)
   A.countIn = async () => {
-    const c = A.ctx(); await c.resume(); clicks(); const bl = beatLen(), t = c.currentTime + 0.1;
-    for (let i = 0; i < 4; i++) tick(t + i * bl, i === 0);
-    countUntil = t + 4 * bl - 0.01; last = t + 3 * bl;
+    const c = A.ctx(); await c.resume(); clicks(); const step = 15 / (+A.song.bpm || 120), t = c.currentTime + 0.1, bar = A.spb() * step;
+    A.beatsAt().forEach((g, i) => tick(t + g * step, i === 0));
+    countUntil = t + bar - 0.01; last = t + A.beatsAt().slice(-1)[0] * step;
     if (!A.au.loopBuf) { A.status("Rendering", true); if (!A.renderBusy()) A.renderNow(); await A.whenRendered(); }
-    if (A.au.loopBuf) A.play("loop", A.au.loopBuf, true, { when: t + 4 * bl });
+    if (A.au.loopBuf) A.play("loop", A.au.loopBuf, true, { when: t + bar });
   };
 
   A.bindMetronome = () => {

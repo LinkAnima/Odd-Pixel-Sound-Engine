@@ -236,10 +236,133 @@ def media_list():
 
 
 def media_used(song):
-    """Ids of the recordings a project's sound effects use."""
+    """Ids of the recordings a project uses: sound-effect layers, audio parts and drum rows (loop, its B patterns
+    and the cues)."""
     song = _loads(song)
-    return sorted({l.get("media") for s in song.get("sfx", []) for l in s.get("layers", [])
-                   if l.get("type") == "sample" and l.get("media")})
+    ids = {l.get("media") for s in song.get("sfx", []) for l in s.get("layers", [])
+           if l.get("type") == "sample" and l.get("media")}
+    parts = list(song.get("parts", [])) + [p for c in song.get("cues", []) or [] for p in c.get("parts", []) or []]
+    for p in parts:
+        for c in [p] + ([p["alt"]] if isinstance(p.get("alt"), dict) else []):
+            if c.get("media"):
+                ids.add(c["media"])
+            ids |= {r.get("media") for r in c.get("rows") or [] if r.get("media")}
+    return sorted(i for i in ids if i)
+
+
+def _recording(mid, name=None):
+    x = MEDIA.get(mid)
+    if x is None:
+        raise RuntimeError("Recording not loaded: " + str(name or mid))
+    return x
+
+
+def _resample_by(x, factor):
+    """Play x `factor` times faster (higher and shorter for factor > 1), like changing a tape's speed."""
+    if abs(factor - 1) < 1e-6 or len(x) < 2:
+        return np.asarray(x, float)
+    n = max(2, int(round(len(x) / factor)))
+    return np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), np.asarray(x, float))
+
+
+def _stretch(x, out_len, frame=2048, hop=512, tol=512):
+    """Change the length of a mono recording without changing its pitch (WSOLA: overlap-add of windowed pieces,
+    each nudged by up to `tol` samples to line up with the last, found on a 4x-decimated copy for speed)."""
+    x = np.asarray(x, float)
+    n = len(x)
+    if n < frame * 2 or out_len < frame:
+        return _resample_by(x, n / max(out_len, 1))
+    if abs(out_len - n) < 2:
+        return x[:out_len].copy()
+    win = np.hanning(frame)
+    ana = hop * n / out_len
+    xp = np.concatenate([np.zeros(tol), x, np.zeros(frame + 2 * tol + hop)])
+    dec = xp[::4]
+    out = np.zeros(out_len + frame)
+    norm = np.zeros(out_len + frame)
+    prev, k, pos = None, 0, 0
+    f4, t4, h4 = frame // 4, tol // 4, hop // 4
+    while pos < out_len:
+        nom = int(round(k * ana))
+        best = nom
+        if prev is not None:
+            a = (prev + tol + hop) // 4
+            target = dec[a:a + f4]
+            b0 = max((nom + tol) // 4 - t4, 0)
+            region = dec[b0:b0 + f4 + 2 * t4]
+            if len(region) >= len(target) > 0:
+                c = np.correlate(region, target, "valid")
+                best = max(min(b0 * 4 + int(np.argmax(c)) * 4 - tol, n), 0)
+        seg = xp[best + tol:best + tol + frame]
+        if len(seg) < frame:
+            seg = np.concatenate([seg, np.zeros(frame - len(seg))])
+        out[pos:pos + frame] += seg * win
+        norm[pos:pos + frame] += win
+        prev, pos, k = best, pos + hop, k + 1
+    y = out[:out_len] / np.maximum(norm[:out_len], 1e-3)
+    return y
+
+
+_CLIPS = {}
+
+
+def _clip(part, song):
+    """An audio part's recording, trimmed, pitched and fitted to whole bars: (mono samples, bars)."""
+    c = part.get("clip") or {}
+    x = _recording(part.get("media"), part.get("media_name"))
+    trim = min(max(float(c.get("trim", 0) or 0), 0.0), len(x) / SR)
+    fit = c.get("fit", "stretch")
+    pitch = float(c.get("pitch", 0) or 0) if fit != "speed" else 0.0
+    bar = _bar_s(song)
+    key = (part.get("media"), trim, fit, pitch, str(c.get("bars", "auto")), bool(c.get("reverse")), round(bar, 6), len(x))
+    if key in _CLIPS:
+        return _CLIPS[key]
+    y = np.asarray(x[int(trim * SR):], float)
+    if c.get("reverse"):
+        y = y[::-1]
+    secs = len(y) / SR  # (the bar count goes by the recording's own length, before any pitch change)
+    b = c.get("bars", "auto")
+    if str(b).isdigit() and int(b) > 0:
+        bars = int(b)
+    elif fit == "off":
+        bars = max(1, int(np.ceil(secs / bar - 0.02)))
+    else:  # the power of two that needs the least change of speed: a 2-bar loop at another tempo stays 2 bars
+        bars = min((1, 2, 4, 8, 16, 32), key=lambda k: abs(np.log(secs / (k * bar))))
+    if pitch and fit != "speed":
+        y = _resample_by(y, 2 ** (pitch / 12))
+    n = int(round(bars * bar * SR))
+    if fit == "stretch":
+        y = _stretch(y, n)
+    elif fit == "speed":
+        y = _resample_by(y, len(y) / n)
+    y = (np.concatenate([y, np.zeros(max(0, n - len(y)))]))[:n]
+    a = min(len(y), int(0.003 * SR))
+    if a:
+        y[:a] *= np.linspace(0, 1, a)
+        y[-a:] *= np.linspace(1, 0, a)
+    if len(_CLIPS) > 24:
+        _CLIPS.clear()
+    _CLIPS[key] = (y, bars)
+    return y, bars
+
+
+def _rec_hit(row):
+    """A drum row that plays one of your recordings: trimmed, pitched (semitones), shortened, reversed."""
+    r = row.get("rec") or {}
+    x = np.asarray(_recording(row.get("media"), row.get("media_name")), float)
+    x = x[int(max(float(r.get("trim", 0) or 0), 0) * SR):]
+    if float(r.get("length", 0) or 0) > 0:
+        x = x[:int(float(r["length"]) * SR)]
+    if r.get("reverse"):
+        x = x[::-1]
+    if float(r.get("pitch", 0) or 0):
+        x = _resample_by(x, 2 ** (float(r["pitch"]) / 12))
+    x = x[:int(8 * SR)].copy()
+    if len(x):
+        a, f = min(len(x), int(0.002 * SR)), min(len(x), int(0.006 * SR))
+        x[:a] *= np.linspace(0, 1, a)
+        x[-f:] *= np.linspace(1, 0, f)
+    return x if len(x) else np.zeros(100)
 
 # ------------------------------------------------------------------ catalog
 
@@ -349,9 +472,62 @@ def clear_cache():
 MIX_ONLY = {"gain", "pan", "send", "duck", "fx", "eq", "mute", "solo", "layer", "name", "auto"}
 
 
+METERS = {"4/4": 16, "3/4": 12, "2/4": 8, "5/4": 20, "6/8": 12, "7/8": 14, "12/8": 24}  # steps (16ths) per bar
+
+
+def _spb(song):
+    """Steps (16th notes) in one bar of the song's time signature."""
+    return METERS.get(str(song.get("meter") or "4/4"), 16)
+
+
+def _bar_s(song):
+    """Seconds in one bar."""
+    return _spb(song) * 15.0 / float(song["bpm"])
+
+
+def _beats(song):
+    """(beats per bar, seconds per beat): quarter notes in x/4, eighth notes in x/8."""
+    m = str(song.get("meter") or "4/4")
+    num, den = (int(x) for x in m.split("/")) if m in METERS else (4, 4)
+    return num, (60.0 if den == 4 else 30.0) / float(song["bpm"])
+
+
+def _fit_steps(notes, src, dst, fill=False):
+    """Notes laid out in bars of `src` steps, moved into bars of `dst` steps. A note that starts past the end of a
+    shorter bar is dropped; one that rings past it is cut at the bar line; a note that held to the end of its bar
+    still does. fill=True repeats the start of each bar to fill a longer one (for generated ideas)."""
+    if src == dst:
+        return notes
+    out = []
+    for n in notes:
+        b, l = divmod(float(n[0]), src)
+        ln = float(n[1])
+        to_end = abs(l + ln - src) < 1e-6
+        reps = [(l, 0)] + ([(l + src, 1)] if fill and dst > src and l + src < dst else [])
+        for pos, _ in reps:
+            if pos >= dst:
+                continue
+            m = list(n)
+            m[0] = b * dst + pos
+            m[1] = dst - pos if to_end and pos == l else min(ln, dst - pos)
+            out.append(m)
+    return out
+
+
+def _fit_pattern(pat, src, dst, bars, fill=False):
+    """A drum pattern (one character per step) from bars of `src` steps to bars of `dst` steps."""
+    if src == dst:
+        return pat
+    out = []
+    for b in range(bars):
+        bar = (pat[b * src:(b + 1) * src] + "." * src)[:src]
+        out.append(bar[:dst] if dst <= src else bar + ((bar * 2)[:dst - src] if fill else "." * (dst - src)))
+    return "".join(out)
+
+
 def _part_key(song, part, bar_pats, total, salt=0):
     sig = {k: v for k, v in part.items() if k not in MIX_ONLY}
-    return json.dumps([sig, bar_pats, song["bpm"], song["bars"], song.get("swing", 0), song.get("seed", 1), salt,
+    return json.dumps([sig, bar_pats, song["bpm"], song["bars"], song.get("swing", 0), song.get("seed", 1), salt, _spb(song),
                        song["key"]["root"], total], sort_keys=True, separators=(",", ":"))
 
 
@@ -359,12 +535,13 @@ def _compose_part(T, K, song, part, bus, bar_pats, total):
     """Write one part into T's bus `bus`."""
     root = int(song["key"]["root"])
     loop_bars = int(song["bars"])
-    steps_loop = loop_bars * 16
+    spb = _spb(song)
+    steps_loop = loop_bars * spb
     kind = part["kind"]
     reps = range(int(np.ceil(total / loop_bars)))
 
     def pat_at(step):
-        b = int(step // 16)
+        b = int(step // spb)
         return bar_pats[b] if 0 <= b < total else None
 
     if kind == "drums":
@@ -372,11 +549,14 @@ def _compose_part(T, K, song, part, bus, bar_pats, total):
             if which not in bar_pats:
                 continue
             for row in content(part, which).get("rows", []):
-                if row.get("sound") not in DRUMS:
+                if row.get("media"):
+                    snd = _rec_hit(row)
+                elif row.get("sound") in DRUMS:
+                    snd = DRUMS[row["sound"]][1](K, root, row.get("params") or {})
+                else:
                     continue
-                snd = DRUMS[row["sound"]][1](K, root, row.get("params") or {})
                 rg = float(row.get("gain", 1.0))
-                is_kick = row["sound"].startswith("kick") or row["sound"] == "hard_kick"
+                is_kick = not row.get("media") and (row["sound"].startswith("kick") or row["sound"] == "hard_kick")
                 for r in reps:
                     for i, acc in _pattern_hits(row["pattern"][:steps_loop]):
                         st = r * steps_loop + i
@@ -447,6 +627,28 @@ def _compose_part(T, K, song, part, bus, bar_pats, total):
             T.add_full(bus, *instruments.wobble_line(T, ln_notes, prm["rate_steps"], 200, prm["cut1"], prm["q"]))
         elif vid == "fm":
             T.add_full(bus, *instruments.fm_bass_line(T, ln_notes, prm["index"], prm["ratio"], 0.35))
+    elif kind == "audio":
+        if not part.get("media"):
+            return
+        y, cb = _clip(part, song)
+        bar_n = T.bar_sample(1)
+        out = np.zeros(T.n)
+        ramp = min(int(0.005 * SR), bar_n // 4)
+        for bar in range(total):
+            if bar_pats[bar] is None:
+                continue
+            i = bar % cb
+            seg = y[i * bar_n:(i + 1) * bar_n]
+            a = T.bar_sample(bar)
+            seg = seg[:max(0, min(len(seg), T.n - a))].copy()
+            if not len(seg):
+                continue
+            if ramp and (bar == 0 or bar_pats[bar - 1] is None) and bar > 0:  # fade in after a silent bar
+                seg[:ramp] *= np.linspace(0, 1, ramp)
+            if ramp and bar + 1 < total and bar_pats[bar + 1] is None:  # and out before one
+                seg[-ramp:] *= np.linspace(1, 0, ramp)
+            out[a:a + len(seg)] += seg
+        T.add_full(bus, out * 0.9)
     elif kind == "break":
         B = toolkit.Break(T, K, tune=float(part.get("tune", 1.0)), swing=float(song.get("swing", 0)),
                           flavour=int(part.get("flavour", 0)))
@@ -461,7 +663,7 @@ def _compose_part(T, K, song, part, bus, bar_pats, total):
             seq = {"straight": lambda b: toolkit.Break.straight(b),
                    "chop": lambda b: toolkit.Break.chop(b, T.rng, 0.35),
                    "halftime": lambda b: toolkit.Break.halftime(b)}.get(m, toolkit.Break.straight)(bar)
-            B.play(bar, seq, 1.0, bus=bus)
+            B.play(bar, seq, 1.0, bus=bus, spb=spb)
 
 
 _GR = {}  # gain reduction captured during a render: {bus: dB array} (compressors), "__master": the limiter
@@ -543,7 +745,8 @@ def _mix_settings(part, bus, gains, sends, delays, sc, pans, inserts, bus_eq=Non
 
 def _automation(T, song, mode, part, bus, total, sends):
     """Loop automation (part['auto'], steps within the loop, repeated) + song automation (bars)."""
-    steps_loop = int(song["bars"]) * 16
+    spb = _spb(song)
+    steps_loop = int(song["bars"]) * spb
     lanes = []
     for lane in part.get("auto") or []:
         pts = lane.get("points") or []
@@ -553,10 +756,10 @@ def _automation(T, song, mode, part, bus, total, sends):
     if mode == "song":
         for lane in (song.get("song") or {}).get("automation") or []:
             if lane.get("part") == part["id"] and lane.get("param") in AUTO_PARAMS and lane.get("points"):
-                lanes.append((lane["param"], [(float(b) * 16, v) for b, v in lane["points"]]))
+                lanes.append((lane["param"], [(float(b) * spb, v) for b, v in lane["points"]]))
     for param, pts in lanes:
         _, kind, *_r, curve = AUTO_PARAMS[param]
-        pts = sorted((min(max(s, 0), total * 16 - 0.01), auto_value(param, v)) for s, v in pts)
+        pts = sorted((min(max(s, 0), total * spb - 0.01), auto_value(param, v)) for s, v in pts)
         if param == "reverb":
             sends[bus] = 1.0  # automation sets the absolute amount
         T.automate(bus, kind, pts, curve)
@@ -568,7 +771,8 @@ def build(song, mode="loop", only=None, seed_offset=0, use_cache=True):
     plan = (song.get("song") or {}).get("sections") if mode == "song" else None
     total = sum(int(s["bars"]) for s in plan) if plan else loop_bars
     seed = int(song.get("seed", 1)) + seed_offset
-    T = Track(float(song["bpm"]), total, seed, float(song.get("swing", 0)))
+    spb = _spb(song)
+    T = Track(float(song["bpm"]), total, seed, float(song.get("swing", 0)), spb)
     song_rng = T.rng
     gains, sends, delays, sc, pans, inserts, bus_of, bus_eq = {}, {}, {}, {}, {}, {}, {}, {}
     parts = song["parts"]
@@ -609,12 +813,12 @@ def build(song, mode="loop", only=None, seed_offset=0, use_cache=True):
         root = int(song["key"]["root"])
         b = 0
         for i, sec in enumerate(plan):
-            st = b * 16
+            st = b * spb
             typ = sec.get("type", "")
             if i > 0:
                 T.add("p_transitions", K.crash(2.4), st, 0.5)
             if typ == "build":
-                T.add("p_transitions", K.riser(int(sec["bars"]) * 16 * T.step, 10000), st, 0.55)
+                T.add("p_transitions", K.riser(int(sec["bars"]) * spb * T.step, 10000), st, 0.55)
             if typ == "drop" and i > 0:
                 T.add("p_transitions", K.impact(), st, 0.7)
                 T.add("p_transitions", K.sub_drop(1.6, float(core.hz(root - 12)), 30), st, 0.6)
@@ -743,7 +947,7 @@ def render(song_json, mode="loop"):
     L2, R2 = _deliver(L, R, song)
     scale = float(np.sqrt((L2 ** 2).mean() + 1e-20) / np.sqrt((np.asarray(dry) ** 2).mean() + 1e-20)) \
         if np.ndim(dry) else 1.0
-    st = _stats(L2, R2, T.bpm)
+    st = _stats(L2, R2, T.bpm * 16 / T.spb)
     st["meters"] = _meters(T, kw, bus_of, scale)
     st["gr"] = _gr_meters(bus_of)
     st["meter_rate"] = 30
@@ -766,7 +970,8 @@ def audition(song_json, part_id, midi=60, row=0, vel=0.8, which="A", length_step
     if kind == "drums":
         rows = content(part, which).get("rows", [])
         r = rows[int(row)] if 0 <= int(row) < len(rows) else None
-        x = DRUMS[r["sound"]][1](K, root, r.get("params") or {}) if r and r["sound"] in DRUMS else np.zeros(100)
+        x = _rec_hit(r) if r and r.get("media") else \
+            DRUMS[r["sound"]][1](K, root, r.get("params") or {}) if r and r["sound"] in DRUMS else np.zeros(100)
     elif kind == "notes" and part.get("voice") in VOICES:
         label, group, call, spec = VOICES[part["voice"]]
         prm = _params(spec, part.get("params"))
@@ -851,7 +1056,7 @@ def _chords_in(song, exclude=None):
 
 def _chord_per_span(song, chords, span):
     """One chord per `span` steps across the loop (the chord sounding at each span start)."""
-    steps = int(song["bars"]) * 16
+    steps = int(song["bars"]) * 16  # ideas are worked out in 4/4 (see suggest)
     out = []
     for s in range(0, steps, span):
         cur = None
@@ -866,6 +1071,16 @@ def suggest(song_json, part_id, kind, variation=0):
     """kind: chords | bass | melody | beat. Returns JSON of the new content for the part: {"notes": [...]} or
     {"rows": [...]}. Each variation number gives a different idea; the project's seed makes them its own."""
     song = _loads(song_json)
+    spb = _spb(song)
+    if spb != 16:  # ideas are worked out in 4/4 bars, then fitted to the song's time signature
+        out = json.loads(suggest(json.dumps(_as_44(song)), part_id, kind, variation))
+        bars = int(song["bars"])
+        if "notes" in out:
+            out["notes"] = [n for n in _fit_steps(out["notes"], 16, spb, fill=True) if n[0] < bars * spb]
+        if "rows" in out:
+            for r in out["rows"]:
+                r["pattern"] = _fit_pattern(r["pattern"], 16, spb, bars, fill=True)
+        return json.dumps(out)
     part = next(p for p in song["parts"] if p["id"] == part_id)
     rng = np.random.default_rng([int(song.get("seed", 1)), _crc(part_id), _crc(kind), int(variation)])
     k = _key(song)
@@ -984,6 +1199,20 @@ def suggest(song_json, part_id, kind, variation=0):
     raise ValueError(f"unknown idea kind {kind!r}")
 
 
+def _as_44(song):
+    """The song with its parts' notes and patterns laid out in 4/4 bars (for working out ideas)."""
+    s = json.loads(json.dumps(song))
+    spb, bars = _spb(s), int(s["bars"])
+    s["meter"] = "4/4"
+    for p in s.get("parts", []):
+        for c in [p] + ([p["alt"]] if isinstance(p.get("alt"), dict) else []):
+            if c.get("notes"):
+                c["notes"] = _fit_steps(c["notes"], spb, 16)
+            for r in c.get("rows") or []:
+                r["pattern"] = _fit_pattern(r.get("pattern", ""), spb, 16, bars)
+    return s
+
+
 def _sounding(found, step, loop_steps):
     """The chord (from the song's chord part) sounding at `step`."""
     step = step % loop_steps
@@ -1028,20 +1257,21 @@ def _dedupe(notes):
 def _one_shot(song, parts, content_bars, tail_s=3.0, seed_salt=7):
     """Render parts non-circularly: content first, silence for the tail, trimmed and loudness-matched."""
     import studio
-    bars = int(np.ceil(content_bars)) + int(np.ceil(tail_s / (240 / float(song["bpm"])))) + 1
+    spb = _spb(song)
+    bars = int(np.ceil(content_bars)) + int(np.ceil(tail_s / _bar_s(song))) + 1
     s2 = dict(song, parts=parts, bars=bars, swing=song.get("swing", 0))
     s2["seed"] = int(song.get("seed", 1)) + seed_salt
     s2.pop("view_patterns", None)
     # notes / patterns are authored over content bars: pad drum patterns so the tail stays silent
     for p in s2["parts"]:
         for r in p.get("rows", []) or []:
-            r["pattern"] = (r["pattern"] + "." * (bars * 16))[: bars * 16]
+            r["pattern"] = (r["pattern"] + "." * (bars * spb))[: bars * spb]
         if p.get("bars_mode"):
             p["bars_mode"] = (list(p["bars_mode"]) + ["off"] * bars)[:bars]
     T, kw, bus_of = build(s2, "loop", use_cache=False)
     if not T.buses:
         return np.zeros(SR // 10), np.zeros(SR // 10)
-    content_n = int(content_bars * 16 * T.step * SR)
+    content_n = int(content_bars * spb * T.step * SR)
     kw["target_rms"] = 0.2 * np.sqrt(max(content_n + 1.5 * SR, 1) / T.n)
     L, R = _render_T(T, kw)
     mag = np.maximum(np.abs(L), np.abs(R))
@@ -1309,15 +1539,17 @@ def _marker_chunks(markers, rate):
     return b"cue " + struct.pack("<I", len(cue)) + cue + b"LIST" + struct.pack("<I", len(adtl)) + adtl
 
 
-def _acid_chunk(bpm, seconds, loop):
-    """Tempo and length in beats (the ACID chunk most DAWs read on import), 4/4."""
+def _acid_chunk(bpm, seconds, loop, meter="4/4"):
+    """Tempo, length in beats and time signature (the ACID chunk most DAWs read on import)."""
     import struct
-    beats = int(round(seconds * bpm / 60))
+    num, den = (int(x) for x in (meter if meter in METERS else "4/4").split("/"))
+    beats = int(round(seconds * bpm / 60))  # in quarter notes
     flags = 0x04 | (0 if loop else 0x01)  # stretchable; one-shot unless it's a loop
-    return b"acid" + struct.pack("<I", 24) + struct.pack("<IHHfIHHf", flags, 60, 0x8000, 0.0, beats, 4, 4, float(bpm))
+    return b"acid" + struct.pack("<I", 24) + struct.pack("<IHHfIHHf", flags, 60, 0x8000, 0.0, beats, den, num, float(bpm))
 
 
-def _wav_bytes(L, R, bits=16, rate=SR, loop=False, mono=False, meta=None, dither=True, markers=None, bpm=None):
+def _wav_bytes(L, R, bits=16, rate=SR, loop=False, mono=False, meta=None, dither=True, markers=None, bpm=None,
+               meter="4/4"):
     import struct
     from scipy.io import wavfile
     L, R = _resample(np.asarray(L, float), rate, loop), _resample(np.asarray(R, float), rate, loop)
@@ -1345,7 +1577,7 @@ def _wav_bytes(L, R, bits=16, rate=SR, loop=False, mono=False, meta=None, dither
     else:
         out += b"".join(c for cid, c in chunks if cid == b"data")
     if bpm:
-        out += _acid_chunk(float(bpm), len(y) / rate, loop)
+        out += _acid_chunk(float(bpm), len(y) / rate, loop, meter)
     if markers:
         out += _marker_chunks(markers, rate)
     if loop:
@@ -1382,7 +1614,7 @@ def _long_version(song, passes=3):
 def _album(L, R, song, fade_bars=8):
     """Album cut: the long render plus a faded tail, mastered louder, not a loop."""
     bpm = float(song["bpm"])
-    nb = min(int(fade_bars * 240 / bpm * SR), len(L))
+    nb = min(int(fade_bars * _bar_s(song) * SR), len(L))
     env = np.linspace(1, 0, nb) ** 1.5
     a = np.concatenate([L, L[:nb] * env])
     b = np.concatenate([R, R[:nb] * env])
@@ -1421,7 +1653,8 @@ def export(song_json, options_json):
                     + (f", key {key}" if key else ""), keywords=f"music {what.lower()} game", **(stats or {}))
 
     def wav(L, R, loop=False, mono=False, meta=None, markers=None, music=True):
-        return _wav_bytes(L, R, bits, rate, loop, mono, meta, dither, markers, float(song["bpm"]) if music else None)
+        return _wav_bytes(L, R, bits, rate, loop, mono, meta, dither, markers, float(song["bpm"]) if music else None,
+                          str(song.get("meter") or "4/4"))
 
     name = _slug(song.get("name", "track"))
     zb = io.BytesIO()
@@ -1445,7 +1678,7 @@ def export(song_json, options_json):
             q = c.get("quantize", "beat")
             cue_files[_slug(c.get("name", c["id"]))] = {
                 "file": f, "quantize": q, "content_bars": float(c.get("bars", 1)),
-                "lead_in_seconds": round(float(c.get("bars", 1)) * 240 / float(song["bpm"]), 4) if q == "none" else 0.0}
+                "lead_in_seconds": round(float(c.get("bars", 1)) * _bar_s(song), 4) if q == "none" else 0.0}
     for mode in modes:
         if mode == "song" and not (song.get("song") or {}).get("sections"):
             continue
@@ -1456,9 +1689,9 @@ def export(song_json, options_json):
         L, R = _render_T(T, kw)
         scale = core.LAST_SCALE
         mL, mR = _deliver(L, R, song)
-        marks = [(b * 240 / float(song["bpm"]), s) for s, b in getattr(T, "sections", [])] if mode == "song" else None
+        marks = [(b * _bar_s(song), s) for s, b in getattr(T, "sections", [])] if mode == "song" else None
         if (mode == "loop" and opt.get("loop")) or mode == "song":
-            report[tag] = _stats(mL, mR, T.bpm)
+            report[tag] = _stats(mL, mR, T.bpm * 16 / T.spb)
             z.writestr(f"{name}/{tag}.wav", wav(mL, mR, loop=mode == "loop", meta=music_meta(
                 tag, "Loop" if mode == "loop" else "Song", {k: report[tag].get(k) for k in ("lufs", "true_peak")}), markers=marks))
         gain = 1.0
@@ -1498,7 +1731,7 @@ def export(song_json, options_json):
             fd, tmp = tempfile.mkstemp(suffix=".mid")
             os.close(fd)
             try:
-                studio.write_midi(tmp, log, T.bpm)
+                studio.write_midi(tmp, log, T.bpm, meter=tuple(int(x) for x in (song.get("meter") if song.get("meter") in METERS else "4/4").split("/")))
                 with open(tmp, "rb") as fh:
                     z.writestr(f"{name}/{tag}.mid", fh.read())
             finally:
@@ -1509,7 +1742,8 @@ def export(song_json, options_json):
                 lvl.setdefault(n_, level)
         if (mode == "loop" and opt.get("loop")) or mode == "song":
             manifest["tracks"][tag] = {
-                "bpm": T.bpm, "bars": T.bars, "beat_seconds": 60 / T.bpm, "bar_seconds": 240 / T.bpm,
+                "bpm": T.bpm, "bars": T.bars, "beat_seconds": _beats(song)[1], "bar_seconds": _bar_s(song),
+                "beats_per_bar": _beats(song)[0], "meter": str(song.get("meter") or "4/4"),
                 "loop_seconds": round(T.n * rate / SR) / rate, "samples": int(round(T.n * rate / SR)),
                 "key": [song["key"]["root"], song["key"]["mode"]],
                 "sections": [[s, b] for s, b in getattr(T, "sections", [])], "full": f"{tag}/{tag}.wav",
@@ -1523,24 +1757,24 @@ def export(song_json, options_json):
                 a, b = _render_T(Lt, kwl)
                 if opt.get("long"):
                     la, lb = _deliver(a, b, song)
-                    report[f"{name}_long"] = _stats(la, lb, T.bpm)
+                    report[f"{name}_long"] = _stats(la, lb, T.bpm * 16 / T.spb)
                     z.writestr(f"{name}/{name}_long.wav", wav(la, lb, loop=True, meta=music_meta(
                         f"{name}_long", "Long loop", {k: report[f"{name}_long"].get(k) for k in ("lufs", "true_peak")})))
                 if opt.get("album") and not (song.get("song") or {}).get("sections"):
                     aa, ab = _album(a, b, song)
                     z.writestr(f"{name}/{name}_album.wav", wav(aa, ab, meta=music_meta(f"{name}_album", "Album version")))
-                    report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
+                    report[f"{name}_album"] = _stats(aa, ab, T.bpm * 16 / T.spb, loop=False)
         if mode == "song" and opt.get("album"):
             aa, ab = _album(L, R, song)
             z.writestr(f"{name}/{name}_album.wav", wav(aa, ab, meta=music_meta(f"{name}_album", "Album version")))
-            report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
+            report[f"{name}_album"] = _stats(aa, ab, T.bpm * 16 / T.spb, loop=False)
     if opt.get("album") and not opt.get("song") and (song.get("song") or {}).get("sections"):
         T, kw, _ = build(song, "song")
         if T.buses:
             a, b = _render_T(T, kw)
             aa, ab = _album(a, b, song)
             z.writestr(f"{name}/{name}_album.wav", wav(aa, ab, meta=music_meta(f"{name}_album", "Album version")))
-            report[f"{name}_album"] = _stats(aa, ab, T.bpm, loop=False)
+            report[f"{name}_album"] = _stats(aa, ab, T.bpm * 16 / T.spb, loop=False)
     csv_rows = []
     if opt.get("sfx"):
         import studio as _studio
@@ -1643,6 +1877,7 @@ def _engine_packs(z, name, manifest, opt, song):
         for tag, t in manifest["tracks"].items():
             lv = t.get("layer_levels", {})
             tracks.append({"name": tag, "bpm": t["bpm"], "bars": t["bars"], "beatSeconds": t["beat_seconds"],
+                           "beatsPerBar": t.get("beats_per_bar", 4),
                            "barSeconds": t["bar_seconds"], "loopSeconds": t["loop_seconds"], "full": t["full"],
                            "layers": [{"name": k, "file": f, "level": int(lv.get(k, 0))} for k, f in t["layers"].items()],
                            "sections": [{"name": str(s_[0]), "bar": int(s_[1])} for s_ in t.get("sections", [])]})
@@ -1672,8 +1907,9 @@ def _engine_packs(z, name, manifest, opt, song):
         def asset(f):  # where Unreal's import puts it: spaces and punctuation in asset names become "_"
             d, _, fn = f.rpartition("/")
             return "/Game/OddPixelMusic/" + (d + "/" if d else "") + re.sub(r"[^A-Za-z0-9_]", "_", fn.rsplit(".", 1)[0])
-        table("Tracks.csv", ["Name", "BPM", "Bars", "BeatSeconds", "BarSeconds", "LoopSeconds", "Full"],
-              [[tag, t["bpm"], t["bars"], t["beat_seconds"], t["bar_seconds"], t["loop_seconds"], asset(t["full"])]
+        table("Tracks.csv", ["Name", "BPM", "Bars", "BeatsPerBar", "BeatSeconds", "BarSeconds", "LoopSeconds", "Full"],
+              [[tag, t["bpm"], t["bars"], t.get("beats_per_bar", 4), t["beat_seconds"], t["bar_seconds"], t["loop_seconds"],
+                asset(t["full"])]
                for tag, t in manifest["tracks"].items()])
         table("Layers.csv", ["Name", "Track", "Layer", "Level", "Sound"],
               [[f"{tag}_{k}", tag, k, int(t.get("layer_levels", {}).get(k, 0)), asset(f)]
@@ -1709,10 +1945,11 @@ UNREAL_README = """Odd Pixel Sound Engine: Unreal package for "{project}"
 
 1. Drag this OddPixelMusic folder into the Content Browser's Content folder (Unreal imports the WAV files as
    Sound Waves under /Game/OddPixelMusic). Loops: open each looping Sound Wave and tick "Looping".
-2. DataTables/*.csv describe everything: tracks (tempo, bars, loop length), their layers and intensity levels,
+2. DataTables/*.csv describe everything: tracks (tempo, time signature, bars, loop length), their layers and intensity levels,
    song sections (bar and start time), cues and sound effects (a variation set lists each file).
    Import a CSV with a matching Structure (fields as in the CSV header; Sound fields as Sound Wave references).
-3. Music in time: use Quartz (Unreal's sample-accurate clock). Create a clock with the track's BPM (4/4), then
+3. Music in time: use Quartz (Unreal's sample-accurate clock). Create a clock with the track's BPM and time signature
+   (BeatsPerBar; in x/8 time a beat is an eighth note and BeatSeconds is half a quarter note), then
    play loops, layers and cues with "Play Quantized" on an Audio Component (Quantization: Bar or Beat).
    Layers: start every layer of a track on the same Quartz bar, then fade each with "Adjust Volume".
    Intensity: a layer is fully on when intensity >= its Level, and fades in over the level below.
