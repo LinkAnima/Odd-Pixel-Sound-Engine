@@ -33,7 +33,8 @@
     let h = '<div class="ehead"><input type="text" id="sfxName" value="' + esc(s.name) + '" aria-label="Sound name" style="font-size:22px;max-width:360px">' +
       '<div class="tools"><button class="btn ink" data-sfxplay="' + esc(s.id) + '">' + (A.au.playing === "sfx:" + s.id ? "Stop" : "Play") + '</button>' +
       '<button class="btn" id="sfxVary" title="Same design, new random detail">New variation</button><button class="btn ghost" id="sfxDup">Duplicate</button><button class="btn ghost" id="sfxPreset" title="Keep this sound to reuse in any project">Save as preset</button><button class="btn ghost" id="sfxDel">Delete</button></div></div>';
-    h += '<div class="render"><div class="wave"><canvas id="sfxWave"></canvas></div><div class="stats" id="sfxStats"></div></div>';
+    h += '<div class="render"><div class="wave' + (A.store.get("ops.sfxView", "wave") === "spectro" ? " tall" : "") + '"><canvas id="sfxWave" aria-label="' + (A.store.get("ops.sfxView", "wave") === "spectro" ? "Spectrogram" : "Waveform") + '"></canvas>' +
+      '<div class="mt-seg sfxview" role="group" aria-label="Display"><button class="chip' + (A.store.get("ops.sfxView", "wave") === "wave" ? " on" : "") + '" data-sfxview="wave">WAVE</button><button class="chip' + (A.store.get("ops.sfxView", "wave") === "spectro" ? " on" : "") + '" data-sfxview="spectro">SPECTROGRAM</button></div></div><div class="stats" id="sfxStats"></div></div>';
     h += '<div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(300px,1fr))">' + s.layers.map((l, i) => {
       const spec = (cat.find((c) => c.id === l.type) || { params: {} }).params;
       let c = '<div class="card" style="padding:16px;gap:10px"><div style="display:flex;gap:8px;align-items:center"><select data-ltype="' + i + '" aria-label="Layer type" style="flex:1">' +
@@ -121,7 +122,7 @@
     });
   }
   function draw() { const s = sx(); if (!s) return; const b = bufs[s.id]; const ok = b && b.sig === sig(s);
-    A.drawWave($("#sfxWave"), ok ? b.buf : null, A.au.playing === "sfx:" + s.id ? A.pos() : -1);
+    (A.store.get("ops.sfxView", "wave") === "spectro" ? A.drawSpectro : A.drawWave)($("#sfxWave"), ok ? b.buf : null, A.au.playing === "sfx:" + s.id ? A.pos() : -1);
     const st = $("#sfxStats"); if (st) st.innerHTML = '<div><span class="lab">Length</span><b>' + (ok ? b.stats.seconds.toFixed(2) + " s" : "–") + '</b></div><div><span class="lab">Variation</span><b>' + (s.variation || 0) + "</b></div>"; }
   A.drawSfx = draw;
 
@@ -135,7 +136,7 @@
       try { const song = A.renderSong(); await A.ensureMedia(song); const r = await A.call("render_sfx", song, id); b = bufs[id] = { sig: sig(s), buf: A.toBuffer(r), stats: r.stats }; A.status("Sound rendered"); }
       catch (e) { A.toast("Sound render failed: " + e.message.slice(0, 140)); A.status("Render failed"); return; }
     }
-    A.play("sfx:" + id, b.buf, false); A.renderSfx();
+    A.au.sfxStats = b.stats; A.play("sfx:" + id, b.buf, false); A.renderSfx();
   };
   // another member of the variation set (index 1..n-1), never the one played just before
   async function playVariation() {
@@ -147,7 +148,7 @@
       try { const song = A.renderSong(); await A.ensureMedia(song); const r = await A.call("render_sfx", song, s.id, i); b = bufs[key] = { sig: sigVar(s), buf: A.toBuffer(r), stats: r.stats }; A.status("Variation rendered"); }
       catch (e) { A.toast("Render failed: " + e.message.slice(0, 140)); A.status("Render failed"); return; }
     }
-    A.play("sfx:" + key, b.buf, false);
+    A.au.sfxStats = b.stats; A.play("sfx:" + key, b.buf, false);
     const st = typeof b.stats === "string" ? JSON.parse(b.stats) : b.stats, info = $("#sfxVarInfo");
     if (info) info.textContent = "File " + (i + 1) + " of " + n + " · " + (st.pitch >= 0 ? "+" : "") + st.pitch + " semitones · " + st.gain_db + " dB";
   }
@@ -161,6 +162,7 @@
       const rc = t.closest("[data-recipe]"); if (rc) { $("#sfxRecipes").classList.remove("on"); const [label, make] = RECIPES[rc.dataset.recipe];
         const s = { id: A.uid(), name: rc.dataset.recipe === "empty" ? "Sound " + (A.song.sfx.length + 1) : label, layers: make(), reverb: rc.dataset.recipe === "explosion" ? 0.35 : 0.15, crush: 0, width: 0.3, variation: 0 };
         A.edit(() => { A.song.sfx.push(s); }, { render: false }); selId = s.id; A.renderSfx(); if (s.layers.length) A.playSfx(s.id, true); A.onboard("sfx"); return; }
+      const sv = t.closest("[data-sfxview]"); if (sv) { A.store.set("ops.sfxView", sv.dataset.sfxview); A.renderSfx(); return; }
       if (t.closest("[data-sfxpreset]")) { $("#sfxRecipes").classList.remove("on"); const ns = await A.useSfxPreset(); if (ns) { selId = ns.id; A.renderSfx(); if (ns.layers.length) A.playSfx(ns.id, true); } return; }
       const pl = t.closest("[data-sfxplay]"); if (pl) { e.stopPropagation(); A.playSfx(pl.dataset.sfxplay); return; }
       const it = t.closest("[data-sfx]"); if (it) { selId = it.dataset.sfx; A.renderSfx(); return; }

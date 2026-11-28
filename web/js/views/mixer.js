@@ -14,7 +14,7 @@
         '<b title="' + esc(p.name) + '">' + esc(p.name) + '</b><span class="lab">' + esc(p.layer || "") + "</span>" +
         '<div class="fadewrap"><canvas class="meter" data-meter="' + esc(p.id) + '" aria-hidden="true"></canvas>' +
         '<input type="range" class="fader" orient="vertical" data-fader="' + esc(p.id) + '" min="' + MIN_DB + '" max="' + MAX_DB + '" step="0.5" value="' + db + '" aria-label="' + esc(p.name) + ' level in dB"></div>' +
-        '<output class="mono" data-db="' + esc(p.id) + '">' + fmtDb(p.gain ?? 0.8) + " dB</output>" +
+        '<output class="mono" data-db="' + esc(p.id) + '">' + fmtDb(p.gain ?? 0.8) + ' dB</output><small class="ppk mono" data-ppk="' + esc(p.id) + '" title="The highest peak of this part in the last render">peak –</small>' +
         knob("Pan", p.id, "pan", p.pan ?? 0, -1, 1) + knob("Reverb", p.id, "send.verb", (p.send || {}).verb ?? 0, 0, 1) + knob("Echo", p.id, "send.echo", (p.send || {}).echo ?? 0, 0, 0.8) +
         '<div class="r"><button class="ms' + (p.mute ? " on" : "") + '" data-mmute="' + esc(p.id) + '" aria-pressed="' + !!p.mute + '" aria-label="Mute ' + esc(p.name) + '">M</button>' +
         '<button class="ms' + (p.solo ? " on" : "") + '" data-msolo="' + esc(p.id) + '" aria-pressed="' + !!p.solo + '" aria-label="Solo ' + esc(p.name) + '">S</button></div></div>';
@@ -23,10 +23,10 @@
     $("#mixMaster").innerHTML = '<div class="strip master"><b>Master</b><span class="lab">' + esc(m.master || "game") + '</span>' +
       '<div class="fadewrap"><canvas class="meter" data-meter="__master" aria-hidden="true"></canvas></div><output class="mono" id="masterDb">–</output>' +
       '<label class="lab mini">Mastering<select id="mixMasterStyle"><option value="game">Game</option><option value="album">Album</option><option value="gentle">Gentle</option><option value="off">Off</option></select></label>' +
-      '<label class="lab mini">Loudness<select id="mixLufs"><option value="-16">−16 LUFS</option><option value="-14">−14 LUFS</option><option value="-18">−18 LUFS</option></select></label>' +
+      '<label class="lab mini">Loudness<select id="mixLufs"><option value="-16">−16 LUFS</option><option value="-14">−14 LUFS</option><option value="-18">−18 LUFS</option><option value="-23">−23 LUFS</option><option value="-24">−24 LUFS</option></select></label>' +
       knob("Reverb size", "__mix", "verb", m.verb ?? 2.2, 0.5, 6) + "</div>";
     $("#mixMasterStyle").value = m.master || "game"; $("#mixLufs").value = String(m.lufs ?? -16);
-    renderStats();
+    renderStats(); tickMixer.st = undefined;
   };
   function knob(label, pid, key, v, lo, hi) {
     return '<label class="prm"><span class="t"><span>' + label + "</span><b>" + (key === "pan" ? (v < -0.05 ? "L" + Math.round(-v * 100) : v > 0.05 ? "R" + Math.round(v * 100) : "C") : (+v).toFixed(2)) +
@@ -36,37 +36,52 @@
   A.on("rendered", () => { if (A.ui.view === "mix") renderStats(); });
 
   // ---------------------------------------------------------------- live meters (called from the main animation loop)
-  function drawMeter(cv, v, pk) {
+  // Each part: left and right, sample peak on a -60..0 dB scale, a 1.2 s peak hold, and its highest peak in this render
+  // (the number under the fader; it turns orange above -1 dBFS). The master reads the playing buffer itself.
+  const MDB = 60, frac = (db) => A.clamp((db + MDB) / MDB, 0, 1);
+  function drawMeter(cv, lv, pk) {
     const W = cv.clientWidth, H = cv.clientHeight; if (!W || !H) return;
     const dpr = window.devicePixelRatio || 1; if (cv.width !== Math.round(W * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
     const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
-    const css = getComputedStyle(document.documentElement);
-    g.fillStyle = css.getPropertyValue("--line"); g.fillRect(0, 0, W, H);
-    // tick marks at -6, -12, -24 dB
-    g.fillStyle = css.getPropertyValue("--grid"); [-6, -12, -24].forEach((d) => g.fillRect(0, H * (-d / 48), W, 1));
-    const h = v * H; g.fillStyle = css.getPropertyValue("--ink"); g.fillRect(0, H - h, W, h);
-    if (pk > 0.02) { g.fillStyle = pk > 0.97 ? css.getPropertyValue("--signal") : css.getPropertyValue("--muted"); g.fillRect(0, H - pk * H, W, 2); }
+    const css = getComputedStyle(document.documentElement), sig = css.getPropertyValue("--signal");
+    const bw = Math.floor((W - 2) / 2);
+    [0, 1].forEach((c) => {
+      const x = c * (bw + 2); g.fillStyle = css.getPropertyValue("--line"); g.fillRect(x, 0, bw, H);
+      g.fillStyle = css.getPropertyValue("--grid"); [-6, -12, -24, -48].forEach((d) => g.fillRect(x, Math.round(H * (1 - frac(d))), bw, 1));
+      const h = lv[c] * H; g.fillStyle = lv[c] > frac(-6) ? sig : css.getPropertyValue("--ink"); g.fillRect(x, H - h, bw, h);
+      if (pk[c] > 0.02) { g.fillStyle = pk[c] > frac(-1) ? sig : css.getPropertyValue("--muted"); g.fillRect(x, Math.round(H - pk[c] * H), bw, 2); }
+    });
   }
   const level = (id, v, now) => { const hd = hold[id] || (hold[id] = { v: 0, t: 0 }); if (v >= hd.v || now - hd.t > 1200) { hd.v = v; hd.t = now; } return hd.v; };
+  const peakText = (db) => (db == null || db <= -59 ? "peak −∞" : "peak " + (db > 0 ? "+" : "") + db.toFixed(1));
+  // [left, right] level 0..1 of a part at position f (0..1) of the playing render, or null
+  A.partLevel = (st, id, f) => {
+    const m = st && st.meters && st.meters[id]; if (!m || f < 0) return null;
+    const p = A.song.parts.find((x) => x.id === id); if (p && (p.mute || (A.song.parts.some((x) => x.solo) && !p.solo))) return [0, 0];
+    const at = (arr) => arr[Math.min(arr.length - 1, Math.floor(f * arr.length))] / 255;
+    return Array.isArray(m) ? [at(m), at(m)] : [at(m.L), at(m.R)];
+  };
   A.tickMixer = () => {
     if (A.ui.view !== "mix" || !A.song) return;
     const now = performance.now(); const playing = A.au.playing === "loop" || A.au.playing === "song";
     const st = A.au.playing === "song" ? A.au.songStats : A.au.stats; const f = A.pos();
     A.$$("#v-mix canvas[data-meter]").forEach((cv) => {
-      const id = cv.dataset.meter; let v = 0;
+      const id = cv.dataset.meter; let v = [0, 0];
       if (playing && f >= 0) {
         if (id === "__master") {
-          const b = A.au.buf; if (b) { const L = b.getChannelData(0), R = b.getChannelData(1); const i0 = Math.floor(f * L.length); let m = 0;
-            for (let i = i0; i < Math.min(L.length, i0 + 2205); i += 2) { const a = Math.max(Math.abs(L[i]), Math.abs(R[i])); if (a > m) m = a; }
-            const db = A.gainToDb(m); v = A.clamp((db + 48) / 48, 0, 1); const o = $("#masterDb"); if (o) o.textContent = (db <= -59 ? "−∞" : db.toFixed(1)) + " dB"; }
-        } else if (st && st.meters && st.meters[id]) {
-          const arr = st.meters[id]; v = arr[Math.min(arr.length - 1, Math.floor(f * arr.length))] / 255;
-          const p = A.song.parts.find((x) => x.id === id); if (p && (p.mute || (A.song.parts.some((x) => x.solo) && !p.solo))) v = 0;
-        }
+          const b = A.au.buf; if (b) { const i0 = Math.floor(f * b.length), top = [0, 0];
+            [0, 1].forEach((c) => { const d = b.getChannelData(Math.min(c, b.numberOfChannels - 1)); for (let i = i0; i < Math.min(d.length, i0 + 1470); i++) { const a = Math.abs(d[i]); if (a > top[c]) top[c] = a; } });
+            const db = top.map((x) => A.gainToDb(x)); v = db.map(frac);
+            const o = $("#masterDb"); if (o) { const m = Math.max(db[0], db[1]); o.textContent = (m <= -59 ? "−∞" : m.toFixed(1)) + " dB"; } }
+        } else v = A.partLevel(st, id, f) || v;
       }
-      const pk = level(id, v, now); drawMeter(cv, v, pk);
+      drawMeter(cv, v, [level(id + "L", v[0], now), level(id + "R", v[1], now)]);
     });
+    if (st !== tickMixer.st) { tickMixer.st = st; // the highest peak of each part in this render
+      A.$$("#v-mix [data-ppk]").forEach((e) => { const m = st && st.meters && st.meters[e.dataset.ppk]; const db = m && !Array.isArray(m) ? m.peak : null;
+        e.textContent = peakText(db); e.classList.toggle("hot", db != null && db > -1); }); }
   };
+  const tickMixer = A.tickMixer;
 
   A.bindMixer = () => {
     const root = $("#v-mix");

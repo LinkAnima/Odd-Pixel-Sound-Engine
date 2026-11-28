@@ -26,7 +26,7 @@ import scipy.signal, scipy.io.wavfile, scipy.ndimage  # noqa: F401
 threading.stack_size(32 * 1024 * 1024)
 
 APP = "Odd Pixel Sound Engine"
-VERSION = "6.3.0"
+VERSION = "6.4.0"
 FROZEN = getattr(sys, "frozen", False)
 BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WEB = os.path.join(BASE, "web")

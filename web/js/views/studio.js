@@ -45,7 +45,7 @@
     // parts
     $("#partList").innerHTML = parts.map((q) =>
       '<div class="part' + (q.id === A.ui.part ? " sel" : "") + '" data-part="' + esc(q.id) + '" role="button" tabindex="0" aria-pressed="' + (q.id === A.ui.part) + '">' +
-      '<span class="nm"><span>' + esc(q.name) + (q.alt && !A.cue() ? ' <small class="pill">A/B</small>' : "") + "</span><small>" + esc(voiceLabel(q)) + "</small></span>" +
+      '<span class="nm"><span>' + esc(q.name) + (q.alt && !A.cue() ? ' <small class="pill">A/B</small>' : "") + "</span><small>" + esc(voiceLabel(q)) + '</small>' + (A.cue() ? "" : '<span class="pmeter" aria-hidden="true"><i data-pm="' + esc(q.id) + '"></i></span>') + "</span>" +
       '<button class="ms' + (q.mute ? " on" : "") + '" data-mute="' + esc(q.id) + '" aria-label="Mute ' + esc(q.name) + '" aria-pressed="' + !!q.mute + '">M</button>' +
       '<button class="ms' + (q.solo ? " on" : "") + '" data-solo="' + esc(q.id) + '" aria-label="Solo ' + esc(q.name) + '" aria-pressed="' + !!q.solo + '">S</button></div>').join("") ||
       '<div class="empty">No parts yet.</div>';

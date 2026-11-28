@@ -10,7 +10,11 @@ The same interface and the same engine run in two places:
   loop files carry their loop points (WAV `smpl` chunk); sound effects can export as variation sets (`name_01` …
   `name_16`, with random pitch and level ranges), in mono for 3D sound; your own recordings (WAV, FLAC, OGG, MP3,
   AIFF) can be layered into sound effects, and project files carry those recordings with them.
-  - **Meters**: spectrum analyser, L/R peak with clip lights, and momentary / short-term loudness (LUFS).
+  - **Meters**: spectrum analyser or spectrogram, stereo scope with a correlation meter, L/R peak with clip lights,
+    and momentary, short-term, integrated loudness and loudness range (LRA), plus a check of each render against a
+    loudness target (streaming, Apple Music, ASWG console or handheld games, EBU R128): integrated loudness, true
+    peak and mono safety. The Mix tab and the Loop part list have left/right meters for every part, and sound
+    effects can be viewed as a spectrogram.
   - **UCS naming**: pick a Universal Category System category for each sound; files are named
     `CatID_FXName_CreatorID_SourceID`, and WAVs carry BWF (`bext`), `LIST/INFO` and `iXML` metadata, with a
     `metadata.csv` for library tools.
@@ -39,7 +43,7 @@ These warnings appear because the app isn't code-signed with a paid developer ce
 GitHub builds and tests the apps every time you push to `main` (see the **Actions** tab). To publish a release:
 
 1. Go to **Releases › Draft a new release**.
-2. Under **Choose a tag**, type a new version such as `v6.3.1` and pick **Create new tag**.
+2. Under **Choose a tag**, type a new version such as `v6.4.1` and pick **Create new tag**.
 3. Click **Publish release**. About 15 minutes later, the installers are attached to it.
 
 Before each build is published, GitHub tests the engine on its own (render, then export every format and the game engine packs) and the

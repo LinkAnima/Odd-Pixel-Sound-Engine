@@ -116,8 +116,11 @@
           if (local >= 0 && local < 16) { A.$$('#dgrid .cell[data-s="' + local + '"]').forEach((c) => c.classList.add("now")); if (odd) { odd.style.display = "block"; odd.style.gridColumn = String(local + 2); } }
           else if (odd) odd.style.display = "none"; }
         A.drawWave($("#loopWave"), A.au.buf, f);
+        if (looping) A.$$("#partList [data-pm]").forEach((e) => { const v = A.partLevel(A.au.stats, e.dataset.pm, f) || [0, 0], m = Math.max(v[0], v[1]);
+          e.style.width = (m * 100).toFixed(1) + "%"; e.classList.toggle("hot", m > 54 / 60); });
       } else if (lastStep !== -1) { lastStep = -1; const ph = $("#ph"); if (ph) ph.style.display = "none"; A.$$("#dgrid .cell.now").forEach((c) => c.classList.remove("now")); const odd = $("#odd"); if (odd) odd.style.display = "none";
-        A.drawWave($("#loopWave"), A.cue() ? (A.au.cueFor === A.ui.ctx ? A.au.cueBuf : null) : A.au.loopBuf, -1); }
+        A.drawWave($("#loopWave"), A.cue() ? (A.au.cueFor === A.ui.ctx ? A.au.cueBuf : null) : A.au.loopBuf, -1);
+        A.$$("#partList [data-pm]").forEach((e) => { e.style.width = "0"; }); }
     }
     if (v === "song" && p === "song") A.drawSongWave();
     if (v === "cues" && p && p.startsWith("cue:")) { const id = p.slice(4); A.drawWave(A.$('[data-cwave="' + id + '"]'), A.au.buf, f); }

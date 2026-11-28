@@ -47,7 +47,7 @@ header.top{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px;padding:
 #keyMode{width:132px}
 .chip{font-family:"JetBrains Mono",monospace;font-size:12px;letter-spacing:.06em;color:var(--muted);border:1px solid var(--line);padding:6px 8px;background:none;min-height:32px}
 .chip.on{color:var(--ink);border-color:var(--ink)}
-.meters{position:fixed;right:16px;bottom:16px;z-index:30;width:min(560px,calc(100vw - 32px));background:var(--surface);border:1px solid var(--grid);border-radius:14px;padding:12px 14px;display:none;flex-direction:column;gap:10px;box-shadow:0 12px 40px rgba(0,0,0,.45)}
+.meters{position:fixed;right:16px;bottom:16px;z-index:30;width:min(720px,calc(100vw - 32px));background:var(--surface);border:1px solid var(--grid);border-radius:14px;padding:12px 14px;display:none;flex-direction:column;gap:10px;box-shadow:0 12px 40px rgba(0,0,0,.45)}
 .meters.on{display:flex}
 .mt-head{display:flex;align-items:center;gap:8px}
 .mt-body{display:flex;gap:12px;height:150px}
@@ -61,10 +61,21 @@ header.top{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px;padding:
 .mt-clip{display:block;width:10px;height:6px;border-radius:2px;background:var(--raise)}
 .mt-clip.on{background:var(--signal)}
 .mt-nums{display:flex;gap:18px;flex-wrap:wrap}
+.mt-seg{display:flex;gap:4px;margin-left:8px}.sfxview{position:absolute;top:6px;right:6px}.sfxview .chip{min-height:26px;padding:3px 6px;font-size:10px;background:var(--surface)}.mt-seg .chip.on{background:var(--ink);color:var(--ground)}
+.mt-scope{display:flex;flex-direction:column;gap:4px;width:130px;flex:none}
+.mt-scope canvas{width:130px;flex:1;min-height:0}
+.mt-corr{display:flex;align-items:center;gap:4px;font:9px "JetBrains Mono",monospace;color:var(--dim)}
+.mt-corrtrack{position:relative;flex:1;height:6px;background:linear-gradient(90deg,rgba(255,90,31,.35) 0 50%,var(--raise) 50%);border-radius:3px}
+.mt-corrtrack i{position:absolute;top:-2px;width:3px;height:10px;margin-left:-1px;background:var(--ink);left:50%}
+.mt-corrtrack i.bad{background:var(--signal)}
+.mt-target{display:flex;align-items:center;gap:8px}.mt-target select{flex:1;min-width:0}
+.mt-check{display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center;font-size:13px}
+.mt-ck{display:inline-flex;gap:5px;align-items:baseline;color:var(--muted)}.mt-ck b{color:var(--ink);font:500 13px "JetBrains Mono",monospace}
+.mt-ck i{font-style:normal;font-weight:700}.mt-ck.ok i{color:var(--ink)}.mt-ck.no i,.mt-ck.no b{color:var(--signal)}
 .mt-nums div{display:flex;flex-direction:column;gap:2px}
 .mt-nums b{font:500 18px "JetBrains Mono",monospace}
 .mt-nums b small,.mt-nums>div>small{font:11px "JetBrains Mono",monospace;color:var(--muted)}
-@media(max-width:600px){.meters{right:8px;left:8px;bottom:8px;width:auto}.mt-body{height:110px}}
+@media(max-width:600px){.meters{right:8px;left:8px;bottom:8px;width:auto}.mt-body{height:110px}.mt-scope{width:90px}.mt-scope canvas{width:90px}.mt-seg .chip{padding:0 6px}}
 .transport{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:auto}
 .playgrp{display:flex;align-items:center;gap:8px}
 .status{font-family:"JetBrains Mono",monospace;font-size:12px;letter-spacing:.06em;color:var(--muted);display:flex;align-items:center;gap:8px;min-height:44px;max-width:300px}
@@ -157,6 +168,7 @@ nav.tabs a small{color:var(--dim);margin-left:6px}
 .render{display:flex;flex-wrap:wrap;align-items:center;gap:12px 24px;border:1px solid var(--line);background:var(--surface);border-radius:16px;padding:14px 18px}
 .wave{flex:1 1 320px;height:56px;position:relative}
 .wave canvas{position:absolute;inset:0;width:100%;height:100%}
+.wave.tall{height:150px}
 .stats{display:flex;flex-wrap:wrap;gap:20px}
 .stats div{display:flex;flex-direction:column}
 .stats b{font-family:"JetBrains Mono",monospace;font-weight:400;font-size:15px;white-space:nowrap}
@@ -207,7 +219,9 @@ nav.tabs a small{color:var(--dim);margin-left:6px}
 .strip .r{display:flex;gap:6px}
 .strip output{font-size:13px}
 .fadewrap{display:flex;gap:8px;height:220px;align-items:stretch}
-.meter{width:12px;height:100%}
+.meter{width:18px;height:100%}
+.ppk{font-size:11px;color:var(--muted)}.ppk.hot{color:var(--signal)}
+.pmeter{display:block;height:3px;margin-top:6px;background:var(--line);border-radius:2px;overflow:hidden}.pmeter i{display:block;height:100%;width:0;background:var(--ink)}.pmeter i.hot{background:var(--signal)}
 .fader{writing-mode:vertical-lr;direction:rtl;width:32px!important;height:100%;min-height:0!important}
 /* cues / sfx */
 .sfxl{flex:1 1 220px;max-width:300px;border-right:1px solid var(--line);padding:16px;display:flex;flex-direction:column;gap:8px}
@@ -438,9 +452,14 @@ body.guided{padding-bottom:84px}
 </div>
 <div class="toast" id="toast" role="status"></div>
 <section class="meters" id="meters" aria-label="Meters">
-  <div class="mt-head"><span class="lab">Meters</span><span style="flex:1"></span><button class="chip" id="mtReset" title="Clear the peak hold and clip lights">RESET</button><button class="x" id="mtClose" aria-label="Close meters">✕</button></div>
+  <div class="mt-head"><span class="lab">Meters</span>
+    <div class="mt-seg" role="group" aria-label="Analyser view"><button class="chip" data-mview="spectrum">SPECTRUM</button><button class="chip" data-mview="spectrogram">SPECTROGRAM</button></div>
+    <span style="flex:1"></span><button class="chip" id="mtReset" title="Clear the peak hold, clip lights and the integrated loudness">RESET</button><button class="x" id="mtClose" aria-label="Close meters">✕</button></div>
   <div class="mt-body">
     <canvas id="mtSpec" aria-label="Spectrum analyser"></canvas>
+    <div class="mt-scope"><canvas id="mtScope" aria-label="Stereo scope"></canvas>
+      <div class="mt-corr" title="Correlation: +1 is mono, 0 is wide, below 0 cancels out on mono speakers"><span>−1</span><div class="mt-corrtrack"><i id="mtCorr"></i></div><span>+1</span></div>
+      <small class="mono" id="mtCorrV" style="text-align:center">–</small></div>
     <div class="mt-peaks" aria-label="Peak meters, left and right">
       <div class="mt-ch"><i class="mt-clip" id="mtClip0" title="Clipped"></i><div class="mt-track"><b id="mtBar0"></b><em id="mtHold0"></em></div><small>L</small></div>
       <div class="mt-ch"><i class="mt-clip" id="mtClip1" title="Clipped"></i><div class="mt-track"><b id="mtBar1"></b><em id="mtHold1"></em></div><small>R</small></div>
@@ -448,9 +467,13 @@ body.guided{padding-bottom:84px}
   </div>
   <div class="mt-nums">
     <div><span class="lab">Momentary</span><b><span id="mtMom">–∞</span> <small>LUFS</small></b></div>
-    <div><span class="lab">Short-term</span><b><span id="mtSt">–∞</span> <small>LUFS</small></b><small id="mtTarget"></small></div>
+    <div><span class="lab">Short-term</span><b><span id="mtSt">–∞</span> <small>LUFS</small></b></div>
+    <div title="Since playback started (gated, BS.1770)"><span class="lab">Integrated</span><b><span id="mtInt">–∞</span> <small>LUFS</small></b></div>
+    <div title="Loudness range since playback started (EBU Tech 3342); needs a few seconds"><span class="lab">Range</span><b><span id="mtLra">–</span> <small>LU</small></b></div>
     <div><span class="lab">Peak</span><b><span id="mtPeak">–∞</span> <small>dBFS</small></b></div>
   </div>
+  <div class="mt-target"><label class="lab" for="mtTargetSel">Target</label><select id="mtTargetSel"></select></div>
+  <div class="mt-check" id="mtCheck" aria-live="polite"></div>
 </section>
 
 <script src="js/util.js"></script>

@@ -337,6 +337,25 @@ def lufs(L, R, momentary=False):
     return float(-0.691 + 10 * np.log10(g2.mean())) if len(g2) else -np.inf
 
 
+def loudness_range(L, R):
+    """Loudness range (LRA, EBU Tech 3342): the spread of 3 s short-term loudness, 10th to 95th percentile,
+    after an absolute gate at -70 LUFS and a relative gate 20 LU under their average. None if under 3 s."""
+    kl, kr = _k_weight(L), _k_weight(R)
+    blk, hop = int(3.0 * core.SR), int(0.1 * core.SR)
+    if len(kl) < blk:
+        return None
+    c = np.concatenate([[0.0], np.cumsum(kl.astype(np.float64) ** 2 + kr.astype(np.float64) ** 2)])
+    starts = np.arange(0, len(kl) - blk + 1, hop)
+    ms = (c[starts + blk] - c[starts]) / blk
+    ld = -0.691 + 10 * np.log10(np.maximum(ms, 1e-12))
+    g = ms[ld > -70]
+    if not len(g):
+        return None
+    rel = -0.691 + 10 * np.log10(g.mean()) - 20
+    st = ld[(ld > -70) & (ld > rel)]
+    return float(np.percentile(st, 95) - np.percentile(st, 10)) if len(st) else None
+
+
 def true_peak(L, R):
     return float(20 * np.log10(max(np.abs(resample_poly(L, 4, 1)).max(), np.abs(resample_poly(R, 4, 1)).max(),
                                    1e-12)))

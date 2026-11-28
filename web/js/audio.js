@@ -55,6 +55,56 @@
     for (let i = 0; i < n; i++) { const h = Math.max(1, Math.min(1, pk[i]) * H); g.fillStyle = f >= 0 && i / n <= f ? ink : dim; g.fillRect(i * (W / n), (H - h) / 2, Math.max(1, W / n - 1), h); }
   };
 
+  // ---- spectrogram of a rendered sound (sound effects): time left to right, frequency up on a log scale,
+  // brightness = level over a 78 dB range; clicks show as thin vertical lines, hum as steady horizontal ones
+  const spectroCache = new WeakMap();
+  function fft(re, im) { // in place, radix 2
+    const n = re.length;
+    for (let i = 1, j = 0; i < n; i++) { let b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b; if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; } }
+    for (let len = 2; len <= n; len <<= 1) { const a = -2 * Math.PI / len, wr = Math.cos(a), wi = Math.sin(a);
+      for (let i = 0; i < n; i += len) { let cr = 1, ci = 0;
+        for (let k = 0; k < len / 2; k++) { const ur = re[i + k], ui = im[i + k], xr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci, xi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
+          re[i + k] = ur + xr; im[i + k] = ui + xi; re[i + k + len / 2] = ur - xr; im[i + k + len / 2] = ui - xi; const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t; } } }
+  }
+  function spectro(buf, cols, rows) {
+    const key = cols + "x" + rows, c = spectroCache.get(buf) || {}; if (c[key]) return c[key];
+    const N = 2048, L = buf.getChannelData(0), R = buf.getChannelData(Math.min(1, buf.numberOfChannels - 1)), sr = buf.sampleRate;
+    const win = new Float32Array(N).map((_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (N - 1)));
+    const out = new Float32Array(cols * rows), re = new Float32Array(N), im = new Float32Array(N), mag = new Float32Array(N / 2), norm = 4 / N;
+    const binLo = new Int32Array(rows), binHi = new Int32Array(rows);
+    for (let y = 0; y < rows; y++) { const f0 = 20 * Math.pow(1000, 1 - (y + 1) / rows), f1 = 20 * Math.pow(1000, 1 - y / rows);
+      binLo[y] = Math.max(1, Math.floor((f0 * N) / sr)); binHi[y] = Math.min(N / 2 - 1, Math.max(binLo[y], Math.ceil((f1 * N) / sr))); }
+    for (let x = 0; x < cols; x++) {
+      const c0 = Math.floor(((x + 0.5) / cols) * L.length) - N / 2;
+      for (let i = 0; i < N; i++) { const j = c0 + i, v = j >= 0 && j < L.length ? (L[j] + R[j]) * 0.5 : 0; re[i] = v * win[i]; im[i] = 0; }
+      fft(re, im); for (let k = 0; k < N / 2; k++) mag[k] = Math.hypot(re[k], im[k]) * norm;
+      for (let y = 0; y < rows; y++) { let m = 0; for (let k = binLo[y]; k <= binHi[y]; k++) if (mag[k] > m) m = mag[k]; out[y * cols + x] = m > 0 ? 20 * Math.log10(m) : -200; }
+    }
+    c[key] = out; spectroCache.set(buf, c); return out;
+  }
+  const rgb = (c) => { const e = document.createElement("canvas").getContext("2d"); e.fillStyle = c.trim(); const h = e.fillStyle; return [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)); };
+  A.drawSpectro = (cv, buf, f) => {
+    if (!cv) return; const W = cv.clientWidth, H = cv.clientHeight; if (!W) return;
+    const dpr = window.devicePixelRatio || 1; if (cv.width !== Math.round(W * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+    const g = cv.getContext("2d"), css = getComputedStyle(document.documentElement);
+    if (!buf) { g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H); g.fillStyle = css.getPropertyValue("--line"); g.fillRect(0, H / 2, W, 1); return; }
+    const cols = Math.min(1200, Math.max(64, Math.round(W))), rows = Math.min(400, Math.max(48, Math.round(H)));
+    const sp = spectro(buf, cols, rows), bg = rgb(css.getPropertyValue("--surface")), ink = rgb(css.getPropertyValue("--ink")), sig = rgb(css.getPropertyValue("--signal"));
+    const ck = cols + "x" + rows + bg + ink + sig, cache = spectroCache.get(buf);
+    let off = cache.img && cache.img.key === ck ? cache.img.canvas : null;
+    if (!off) {
+      const img = new ImageData(cols, rows);
+      for (let i = 0; i < sp.length; i++) { const t = Math.max(0, Math.min(1, (sp[i] + 84) / 78)), c = ink, k = Math.pow(t, 1.5);
+        img.data[i * 4] = bg[0] + (c[0] - bg[0]) * k; img.data[i * 4 + 1] = bg[1] + (c[1] - bg[1]) * k; img.data[i * 4 + 2] = bg[2] + (c[2] - bg[2]) * k; img.data[i * 4 + 3] = 255; }
+      off = document.createElement("canvas"); off.width = cols; off.height = rows; off.getContext("2d").putImageData(img, 0, 0);
+      cache.img = { key: ck, canvas: off };
+    }
+    g.setTransform(1, 0, 0, 1, 0, 0); g.imageSmoothingEnabled = true; g.drawImage(off, 0, 0, cv.width, cv.height);
+    g.setTransform(dpr, 0, 0, dpr, 0, 0); g.font = "10px 'JetBrains Mono', monospace"; g.textBaseline = "middle"; g.fillStyle = css.getPropertyValue("--muted");
+    for (const [fq, t] of [[100, "100"], [1000, "1k"], [10000, "10k"]]) { const y = H * (1 - Math.log10(fq / 20) / 3); g.fillRect(0, y, 4, 1); g.fillText(t, 6, y); }
+    if (f >= 0) { g.fillStyle = css.getPropertyValue("--signal"); g.fillRect(Math.round(f * W), 0, 1, H); }
+  };
+
   // ---- instant previews: one note / hit, rendered by the engine once and cached
   const prevCache = new Map();
   let prevSrc = null;

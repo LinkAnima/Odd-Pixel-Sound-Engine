@@ -618,14 +618,17 @@ def _stats(L, R, bpm, loop=True):
     out = {"lufs": round(lv, 2) if np.isfinite(lv) else None, "true_peak": round(studio.true_peak(L, R), 2),
            "seconds": round(len(L) / SR, 3), "samples": len(L),
            "correlation": round(float(np.corrcoef(L, R)[0, 1]) if np.std(L) > 1e-9 else 1.0, 3)}
+    lra = studio.loudness_range(L, R)
+    out["lra"] = round(lra, 1) if lra is not None else None
     if loop:
         out["seam_ok"] = bool(studio.seam(L, R, bpm)["ok"])
     return out
 
 
-def _meters(T, kw, bus_of, scale=1.0, rate=20):
-    """Approximate level per part over time (0..255 = -48..0 dBFS), after the part's fader and the mix's loudness
-    scaling (before reverb, so a meter shows the part itself)."""
+def _meters(T, kw, bus_of, scale=1.0, rate=30):
+    """Level per part over time, left and right (0..255 = -60..0 dBFS, sample peak in each 1/30 s), after the
+    part's fader and the mix's loudness scaling (before reverb, so a meter shows the part itself), plus each
+    part's highest peak in dBFS."""
     hop = int(SR / rate)
     out = {}
     for bus, p in bus_of.items():
@@ -634,9 +637,15 @@ def _meters(T, kw, bus_of, scale=1.0, rate=20):
         n = len(L) // hop
         if n == 0:
             continue
-        x = (np.abs(L[:n * hop]) + np.abs(R[:n * hop])).reshape(n, hop).max(1) * 0.5 * g
-        db = 20 * np.log10(np.maximum(x, 1e-6))
-        out[p["id"]] = np.clip((db + 48) / 48 * 255, 0, 255).astype(int).tolist()
+        m = {}
+        top = 1e-9
+        for ch, x in (("L", L), ("R", R)):
+            pk = np.abs(x[:n * hop]).reshape(n, hop).max(1) * g
+            top = max(top, float(pk.max()))
+            db = 20 * np.log10(np.maximum(pk, 1e-6))
+            m[ch] = np.clip((db + 60) / 60 * 255, 0, 255).astype(int).tolist()
+        m["peak"] = round(20 * np.log10(top), 1)
+        out[p["id"]] = m
     return out
 
 
@@ -655,7 +664,7 @@ def render(song_json, mode="loop"):
         if np.ndim(dry) else 1.0
     st = _stats(L2, R2, T.bpm)
     st["meters"] = _meters(T, kw, bus_of, scale)
-    st["meter_rate"] = 20
+    st["meter_rate"] = 30
     st["cache"] = dict(STATS)
     st["sections"] = [[s, b] for s, b in getattr(T, "sections", [])]
     return {"L": L2.astype(np.float32), "R": R2.astype(np.float32), "stats": json.dumps(st)}
@@ -1107,8 +1116,8 @@ def render_sfx(song_json, sfx_id, index=0):
         if gain_db:
             L, R = L * 10 ** (gain_db / 20), R * 10 ** (gain_db / 20)
     return {"L": L.astype(np.float32), "R": R.astype(np.float32),
-            "stats": json.dumps({"seconds": round(len(L) / SR, 3), "samples": len(L), "index": index,
-                                 "pitch": round(semis, 2), "gain_db": round(gain_db, 2)})}
+            "stats": json.dumps(dict(_stats(L, R, 120.0, loop=False), index=index,
+                                     pitch=round(semis, 2), gain_db=round(gain_db, 2)))}
 
 
 # ------------------------------------------------------------------ export
