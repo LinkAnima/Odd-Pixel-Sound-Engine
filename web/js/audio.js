@@ -8,22 +8,38 @@
   A.toBuffer = (r) => { const c = A.ctx(); const b = c.createBuffer(2, r.L.length, 44100); b.copyToChannel(r.L, 0); b.copyToChannel(r.R, 1); return b; };
 
   function start(buf, when, offset, loop) {
-    const c = A.ctx(); const s = c.createBufferSource(); s.buffer = buf; s.loop = loop; s.connect(A.master());
+    const c = A.ctx(); const s = c.createBufferSource(); s.buffer = buf; s.loop = loop; s.connect(A.appOut());
     s.start(when, (offset || 0) % buf.duration); return s;
   }
   let gain = null;
   A.master = () => { if (!gain) { gain = A.ctx().createGain(); gain.connect(A.ctx().destination); } return gain; };
+  // your music goes through this on its way to the master, so the reference track (A/B) can take its place
+  let app = null;
+  A.appOut = () => { if (!app) { app = A.ctx().createGain(); app.connect(A.master()); } return app; };
 
   // which: "loop" | "song" | "one" (one-shot: cue / sfx / example preview)
-  A.play = (which, buf, loop = true) => {
+  // opts (song): { at: start position in seconds, region: [start, end] seconds to loop instead of the whole buffer }
+  let off = 0, region = null;
+  A.play = (which, buf, loop = true, opts = {}) => {
     buf = buf || (which === "song" ? A.au.songBuf : A.au.loopBuf);
     if (!buf) return false;
     const c = A.ctx(); c.resume(); A.stop(true);
-    t0 = c.currentTime + 0.03; src = start(buf, t0, 0, loop); A.au.buf = buf; A.au.playing = which; A.au.loopPlay = loop;
+    region = loop && opts.region ? [Math.max(0, opts.region[0]), Math.min(buf.duration, opts.region[1])] : null;
+    off = Math.max(0, Math.min(buf.duration - 0.01, opts.at != null ? opts.at : region ? region[0] : 0));
+    t0 = opts.when && opts.when > c.currentTime ? opts.when : c.currentTime + 0.03; src = start(buf, t0, off, loop);
+    if (region) { src.loopStart = region[0]; src.loopEnd = region[1]; }
+    A.au.buf = buf; A.au.playing = which; A.au.loopPlay = loop; A.au.region = region;
     if (!loop) src.onended = () => { if (A.au.buf === buf && A.au.playing === which) { A.au.playing = null; A.emit("playstate"); } };
     A.emit("playstate"); return true;
   };
   A.stop = (silent) => { if (src) { try { src.onended = null; src.stop(); } catch (e) {} src = null; } const was = A.au.playing; A.au.playing = null; if (!silent && was) A.emit("playstate"); };
+  // where playback is, in seconds of the playing buffer (-1 when stopped)
+  A.posSec = () => {
+    if (!A.au.playing || !A.au.buf) return -1; const d = A.au.buf.duration; let p = off + Math.max(0, A.ctx().currentTime - t0);
+    if (!A.au.loopPlay) return Math.min(p, d);
+    if (region) { const [a, b] = region; if (p >= b) p = a + ((p - a) % (b - a)); return p; }
+    return p % d;
+  };
 
   // swap in a fresh loop render on the next loop boundary, so editing never interrupts the groove
   A.swapLoop = (buf) => {
@@ -34,7 +50,7 @@
     setTimeout(() => { if (A.au.playing === "loop") A.au.buf = buf; }, Math.max(0, left * 1000));
   };
   // 0..1 position in the playing buffer (-1 when stopped)
-  A.pos = () => { if (!A.au.playing || !A.au.buf) return -1; const p = A.ctx().currentTime - t0; if (p < 0) return 0; const f = p / A.au.buf.duration; return A.au.loopPlay ? f % 1 : Math.min(f, 1); };
+  A.pos = () => { const p = A.posSec(); return p < 0 ? -1 : p / A.au.buf.duration; };
 
   // ---- waveform peaks (cached per buffer)
   const peaks = new WeakMap();

@@ -35,7 +35,8 @@
       return '<label class="opt' + (off ? " dis" : "") + '"><input type="checkbox" data-o="' + k + '"' + (o[k] && !off ? " checked" : "") + (off ? " disabled" : "") + '><span><b>' + t + (n ? " (" + n + ")" : "") + "</b><small>" +
         (off ? (k === "song" ? "Add sections in the Song tab first." : "None in this project yet.") : d) + "</small></span></label>";
     }).join("");
-    $("#o-bits").value = o.bits === "float" ? "float" : "16";
+    $("#o-bits").value = o.bits === "float" ? "float" : String(o.bits) === "24" ? "24" : "16";
+    $("#o-dither").value = o.dither === false ? "off" : "on"; $("#o-dither").disabled = $("#o-bits").value === "float";
     $("#o-rate").value = String(o.rate) === "48000" ? "48000" : "44100";
     $("#o-sfxch").value = o.mono_sfx ? "mono" : "stereo";
     $("#o-ucs").value = o.ucs ? "ucs" : "simple";
@@ -73,13 +74,14 @@
     mp3: ["MP3", "For sharing: 320 kbps, plays everywhere. MP3 adds a tiny gap at the loop point, so the Godot pack stays WAV: use OGG for game loops."],
   };
   function fmtNote() { const n = $("#fmtNote"), f = $("#o-fmt"); if (n && f && FORMATS[f.value]) n.textContent = FORMATS[f.value][1]; }
-  const collect = () => { const o = {}; A.$$("#exOpts [data-o]").forEach((c) => { o[c.dataset.o] = c.checked && !c.disabled; }); o.bits = $("#o-bits").value === "float" ? "float" : 16;
+  const collect = () => { const o = {}; A.$$("#exOpts [data-o]").forEach((c) => { o[c.dataset.o] = c.checked && !c.disabled; }); o.bits = $("#o-bits").value === "float" ? "float" : $("#o-bits").value === "24" ? 24 : 16;
+    o.dither = $("#o-dither").value !== "off";
     o.rate = $("#o-rate").value === "48000" ? 48000 : 44100; o.mono_sfx = $("#o-sfxch").value === "mono"; o.ucs = $("#o-ucs").value === "ucs"; return o; };
   async function doExport() {
     const b = $("#exportBtn");
     if (!A.DESK && readyZip) { if (await A.saveFile(readyZip.name, readyZip.data.slice(0))) { A.toast("Saved."); readyZip = null; b.textContent = "Export .zip"; } return; }
     if (!A.engineReady || !A.song) return;
-    const opt = collect(); if (!Object.entries(opt).some(([k, v]) => !["bits", "rate", "mono_sfx", "ucs"].includes(k) && v)) { A.toast("Pick at least one thing to export."); return; }
+    const opt = collect(); if (!Object.entries(opt).some(([k, v]) => !["bits", "dither", "rate", "mono_sfx", "ucs"].includes(k) && v)) { A.toast("Pick at least one thing to export."); return; }
     b.disabled = true; b.textContent = "Rendering export…"; A.status("Exporting (long versions take a while)", true); const t0 = performance.now();
     try {
       if (A.DESK) {
@@ -114,7 +116,7 @@
     root.addEventListener("change", (e) => {
       const t = e.target;
       if (t.id === "o-creator" || t.id === "o-library") { A.edit(() => { A.song.library = Object.assign({}, A.song.library, { [t.id === "o-creator" ? "creator" : "name"]: t.value.trim() }); }, { render: false }); return; }
-      if (t.dataset.o || t.id === "o-bits" || t.id === "o-rate" || t.id === "o-sfxch" || t.id === "o-ucs" || t.id === "o-fmt") { heavyNote(); const o = Object.assign(opts(), collect()); if ($("#o-fmt")) { o.fmt = $("#o-fmt").value; fmtNote(); } A.store.set("ops.exportOpts", o); readyZip = null; if (!A.DESK) $("#exportBtn").textContent = "Export .zip"; return; }
+      if (t.dataset.o || t.id === "o-bits" || t.id === "o-dither" || t.id === "o-rate" || t.id === "o-sfxch" || t.id === "o-ucs" || t.id === "o-fmt") { heavyNote(); $("#o-dither").disabled = $("#o-bits").value === "float"; const o = Object.assign(opts(), collect()); if ($("#o-fmt")) { o.fmt = $("#o-fmt").value; fmtNote(); } A.store.set("ops.exportOpts", o); readyZip = null; if (!A.DESK) $("#exportBtn").textContent = "Export .zip"; return; }
       if (t.id === "o-master") { A.edit(() => { A.song.mix.master = t.value; }); return; }
       if (t.id === "o-lufs") { A.edit(() => { A.song.mix.lufs = +t.value; }); return; }
     });

@@ -167,6 +167,18 @@
   const prm = (label, key, val, min, max, step, fmt) =>
     '<label class="prm"><span class="t"><span>' + esc(label) + "</span><b>" + esc(fmt ? fmt(val) : (+val).toFixed(step >= 1 ? 0 : 2)) +
     '</b></span><input type="range" data-prm="' + key + '" min="' + min + '" max="' + max + '" step="' + step + '" value="' + val + '"></label>';
+  // the compressor's full settings (all values the engine reads from fx.params)
+  const COMP = [["thresh", "Threshold", -60, 0, 0.5, (v) => v + " dB"], ["ratio", "Ratio", 1, 20, 0.1, (v) => (+v).toFixed(1) + ":1"], ["attack", "Attack", 0.1, 100, 0.1, (v) => v + " ms"],
+    ["release", "Release", 10, 1000, 5, (v) => v + " ms"], ["knee", "Knee", 0, 12, 0.5, (v) => v + " dB"], ["makeup", "Makeup", 0, 24, 0.5, (v) => "+" + v + " dB"]];
+  A.compFromAmount = (a) => ({ thresh: Math.round((-6 - 24 * a) * 2) / 2, ratio: Math.round((2 + 6 * a) * 10) / 10, attack: 5, release: 120, knee: 6, makeup: Math.round(6 * a * 2) / 2 });
+  function compHTML(f, i, p) {
+    let st = A.cue() ? null : A.au.stats; if (typeof st === "string") try { st = JSON.parse(st); } catch (e) { st = null; }
+    const g = st && st.gr && st.gr[p.id];
+    return '<div class="compset">' + COMP.map(([k, l, lo, hi, step, fmt]) => { const v = f.params[k] ?? A.compFromAmount(0.5)[k];
+      return '<label class="prm"><span class="t"><span>' + l + "</span><b>" + fmt(v) + '</b></span><input type="range" data-fxp="' + i + ":" + k + '" min="' + lo + '" max="' + hi + '" step="' + step + '" value="' + v + '"></label>'; }).join("") +
+      '<small class="mono" style="color:var(--muted)">' + (g ? "Most gain reduction: " + g.max.toFixed(1) + " dB" : "Gain reduction shows after the next render") + "</small></div>";
+  }
+  A.compFmt = (k, v) => (COMP.find((c) => c[0] === k) || [0, 0, 0, 0, 0, String])[5](v);
   function renderInspector(p) {
     let h = '<div class="ig"><span class="lab">' + KIND[p.kind] + '</span><input type="text" id="partName" value="' + esc(p.name) + '" aria-label="Part name"></div>';
     if ((p.kind === "notes" || p.kind === "line") && A.cat) {
@@ -182,13 +194,19 @@
     h += '<div class="ig"><span class="lab">Mix</span>' + prm("Level", "gain", p.gain ?? 0.8, 0, 1.5, 0.01) + prm("Pan", "pan", p.pan ?? 0, -1, 1, 0.01) +
       prm("Reverb", "send.verb", (p.send || {}).verb ?? 0, 0, 1, 0.01) + prm("Echo", "send.echo", (p.send || {}).echo ?? 0, 0, 0.8, 0.01) +
       prm("Duck under kick", "duck", p.duck ?? 0, 0, 0.8, 0.01) + "</div>";
-    h += '<div class="ig"><span class="lab">Effects</span>' + (p.fx || []).map((f, i) =>
-      '<div class="fxrow"><span>' + esc((A.cat ? A.cat.fx.find((x) => x.id === f.type) || {} : {}).label || f.type) + '</span><input type="range" data-fx="' + i + '" min="0" max="1" step="0.01" value="' + (f.amount ?? 0.5) +
-      '" aria-label="Amount"><button class="x" data-fxdel="' + i + '" aria-label="Remove effect">✕</button></div>').join("") +
+    h += '<div class="ig"><span class="lab">EQ' + (p.eq && p.eq.on === false ? " · bypassed" : "") + '</span><button class="eqthumb" id="openEq" aria-label="Edit the EQ of ' + esc(p.name) + '" title="Edit EQ"><canvas id="eqMini"></canvas><span>' + (A.eqActive(p) ? "Edit EQ" : "+ Add EQ") + "</span></button></div>";
+    h += '<div class="ig"><span class="lab">Effects</span>' + (p.fx || []).map((f, i) => {
+      const comp = f.type === "compress", full = comp && f.params;
+      return '<div class="fxrow"><span>' + esc((A.cat ? A.cat.fx.find((x) => x.id === f.type) || {} : {}).label || f.type) + "</span>" +
+        (full ? '<span class="grwrap" title="Gain reduction while it plays"><i class="grbar" data-gr="' + esc(p.id) + '"></i></span>' : '<input type="range" data-fx="' + i + '" min="0" max="1" step="0.01" value="' + (f.amount ?? 0.5) + '" aria-label="Amount">') +
+        (comp ? '<button class="x' + (full ? " on" : "") + '" data-fxset="' + i + '" aria-pressed="' + !!full + '" aria-label="' + (full ? "Back to the one-knob compressor" : "Show all compressor settings") + '" title="' + (full ? "One knob" : "All settings") + '">⚙</button>' : "") +
+        '<button class="x" data-fxdel="' + i + '" aria-label="Remove effect">✕</button></div>' + (full ? compHTML(f, i, p) : "");
+    }).join("") +
       (A.cat ? '<select id="fxAdd" aria-label="Add effect"><option value="">+ Add effect</option>' + A.cat.fx.map((f) => "<option value=" + f.id + ">" + esc(f.label) + "</option>").join("") + "</select>" : "") + "</div>";
     if (!A.cue()) h += '<label class="ig"><span class="lab">Game layer</span><select id="layerSel">' + ["harmony", "bass", "rhythm", "lead", "fx"].map((l) => "<option" + ((p.layer || "harmony") === l ? " selected" : "") + ">" + l + "</option>").join("") + "</select></label>";
     h += '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost" id="savePartPreset" title="Keep this instrument to reuse in any project">Save as preset</button><button class="btn ghost" id="delPart">Delete part</button></div>';
     $("#insp").innerHTML = h;
+    A.drawEq($("#eqMini"), p.eq);
   }
   function renderStats() {
     const e = $("#loopStats"); if (!e) return;
@@ -442,15 +460,18 @@
       if (t.closest("[data-dup]")) { duplicateSel(p); return; }
       if (t.closest("[data-slide]")) { A.edit(() => { [...A.ui.sel].forEach((i) => { const n = A.cur(p).notes[i]; n[4] = n[4] ? 0 : 1; }); }, { sel: true }); A.renderStudio(); return; }
       const bm = t.closest("[data-bm]"); if (bm) { A.edit(() => { const c = A.cur(p); c.bars_mode = c.bars_mode || []; while (c.bars_mode.length < A.ctxBars()) c.bars_mode.push("straight"); c.bars_mode[+bm.dataset.bm] = bm.dataset.mode; }); A.renderStudio(); return; }
+      const fs = t.closest("[data-fxset]"); if (fs) { const f = p.fx[+fs.dataset.fxset]; A.edit(() => { if (f.params) delete f.params; else f.params = A.compFromAmount(f.amount ?? 0.5); }); A.renderStudio(); return; }
       const fd = t.closest("[data-fxdel]"); if (fd) { A.edit(() => { p.fx.splice(+fd.dataset.fxdel, 1); }); A.renderStudio(); return; }
       const adl = t.closest("[data-autodel]"); if (adl) { A.edit(() => { p.auto.splice(+adl.dataset.autodel, 1); }); A.renderStudio(); return; }
       if (t.closest("[data-playcue]")) { A.playContext(); return; }
+      if (t.closest("#openEq")) { A.openEq(p.id); return; }
       if (t.closest("#savePartPreset")) { A.savePartPreset(p); return; }
       if (t.closest("#delPart")) { if (await A.confirm("Delete part", "Delete “" + p.name + "”? You can undo this.", "Delete")) { A.edit(() => { const arr = A.ctxParts(); arr.splice(arr.indexOf(p), 1); }); A.ui.part = null; A.renderStudio(); } return; }
     });
     root.addEventListener("keydown", (e) => { const pt = e.target.closest("[data-part]"); if (pt && (e.key === "Enter" || e.key === " ") && e.target === pt) { e.preventDefault(); pt.click(); } });
     root.addEventListener("input", (e) => {
       const t = e.target; if (t.dataset.prm) { const b = t.previousElementSibling && t.previousElementSibling.querySelector("b"); if (b) b.textContent = (+t.value).toFixed(+t.step >= 1 ? 0 : 2); }
+      if (t.dataset.fxp) { const b = t.previousElementSibling && t.previousElementSibling.querySelector("b"); if (b) b.textContent = A.compFmt(t.dataset.fxp.split(":")[1], t.value); }
     });
     root.addEventListener("change", (e) => {
       const t = e.target; const p = A.part();
@@ -462,6 +483,7 @@
       if (t.id === "chromatic") { A.ui.chromatic = t.checked; A.renderStudio(); return; }
       if (t.dataset.prm) { A.edit(() => { const k = t.dataset.prm.split("."); let o = p; for (let i = 0; i < k.length - 1; i++) { o[k[i]] = o[k[i]] || {}; o = o[k[i]]; } o[k[k.length - 1]] = +t.value; }); return; }
       if (t.dataset.fx) { A.edit(() => { p.fx[+t.dataset.fx].amount = +t.value; }); return; }
+      if (t.dataset.fxp) { const [i, k] = t.dataset.fxp.split(":"); A.edit(() => { p.fx[+i].params[k] = +t.value; }); return; }
       if (t.dataset.rowsound) { A.edit(() => { A.cur(p).rows[+t.dataset.rowsound].sound = t.value; }); A.audition(p, 60, +t.dataset.rowsound, A.which(p)); A.renderStudio(); return; }
       if (t.dataset.rowgain) { A.edit(() => { A.cur(p).rows[+t.dataset.rowgain].gain = +t.value; }); return; }
       if (t.id === "partName") { A.edit(() => { p.name = t.value.trim() || KIND[p.kind]; }, { render: false }); A.renderStudio(); return; }

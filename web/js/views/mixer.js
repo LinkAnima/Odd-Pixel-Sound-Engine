@@ -13,20 +13,25 @@
       return '<div class="strip' + (p.mute ? " muted" : "") + '" data-pid="' + esc(p.id) + '">' +
         '<b title="' + esc(p.name) + '">' + esc(p.name) + '</b><span class="lab">' + esc(p.layer || "") + "</span>" +
         '<div class="fadewrap"><canvas class="meter" data-meter="' + esc(p.id) + '" aria-hidden="true"></canvas>' +
+        ((p.fx || []).some((f) => f.type === "compress") ? '<span class="grcol" title="Compressor gain reduction"><i data-grm="' + esc(p.id) + '"></i></span>' : "") +
         '<input type="range" class="fader" orient="vertical" data-fader="' + esc(p.id) + '" min="' + MIN_DB + '" max="' + MAX_DB + '" step="0.5" value="' + db + '" aria-label="' + esc(p.name) + ' level in dB"></div>' +
         '<output class="mono" data-db="' + esc(p.id) + '">' + fmtDb(p.gain ?? 0.8) + ' dB</output><small class="ppk mono" data-ppk="' + esc(p.id) + '" title="The highest peak of this part in the last render">peak –</small>' +
+        '<button class="eqthumb sm" data-meq="' + esc(p.id) + '" aria-label="EQ of ' + esc(p.name) + '" title="Edit EQ"><canvas data-eqc="' + esc(p.id) + '"></canvas><span>EQ</span></button>' +
         knob("Pan", p.id, "pan", p.pan ?? 0, -1, 1) + knob("Reverb", p.id, "send.verb", (p.send || {}).verb ?? 0, 0, 1) + knob("Echo", p.id, "send.echo", (p.send || {}).echo ?? 0, 0, 0.8) +
         '<div class="r"><button class="ms' + (p.mute ? " on" : "") + '" data-mmute="' + esc(p.id) + '" aria-pressed="' + !!p.mute + '" aria-label="Mute ' + esc(p.name) + '">M</button>' +
         '<button class="ms' + (p.solo ? " on" : "") + '" data-msolo="' + esc(p.id) + '" aria-pressed="' + !!p.solo + '" aria-label="Solo ' + esc(p.name) + '">S</button></div></div>';
     }).join("") || '<div class="empty">No parts yet.</div>';
     const m = A.song.mix;
     $("#mixMaster").innerHTML = '<div class="strip master"><b>Master</b><span class="lab">' + esc(m.master || "game") + '</span>' +
-      '<div class="fadewrap"><canvas class="meter" data-meter="__master" aria-hidden="true"></canvas></div><output class="mono" id="masterDb">–</output>' +
+      '<div class="fadewrap"><canvas class="meter" data-meter="__master" aria-hidden="true"></canvas><span class="grcol" title="Limiter gain reduction"><i data-grm="__master"></i></span></div><output class="mono" id="masterDb">–</output>' +
+      '<small class="ppk mono" id="masterGr">limiter –</small>' +
+      '<label class="lab mini">Ceiling<select id="mixCeil">' + [-0.1, -0.3, -0.5, -1, -2, -3].map((c) => '<option value="' + c + '">' + String(c).replace("-", "−") + " dBTP</option>").join("") + "</select></label>" +
       '<label class="lab mini">Mastering<select id="mixMasterStyle"><option value="game">Game</option><option value="album">Album</option><option value="gentle">Gentle</option><option value="off">Off</option></select></label>' +
       '<label class="lab mini">Loudness<select id="mixLufs"><option value="-16">−16 LUFS</option><option value="-14">−14 LUFS</option><option value="-18">−18 LUFS</option><option value="-23">−23 LUFS</option><option value="-24">−24 LUFS</option></select></label>' +
       knob("Reverb size", "__mix", "verb", m.verb ?? 2.2, 0.5, 6) + "</div>";
-    $("#mixMasterStyle").value = m.master || "game"; $("#mixLufs").value = String(m.lufs ?? -16);
+    $("#mixMasterStyle").value = m.master || "game"; $("#mixLufs").value = String(m.lufs ?? -16); $("#mixCeil").value = String(m.ceiling ?? -1);
     renderStats(); tickMixer.st = undefined;
+    A.$$("#mixStrips [data-eqc]").forEach((c) => A.drawEq(c, (A.song.parts.find((x) => x.id === c.dataset.eqc) || {}).eq));
   };
   function knob(label, pid, key, v, lo, hi) {
     return '<label class="prm"><span class="t"><span>' + label + "</span><b>" + (key === "pan" ? (v < -0.05 ? "L" + Math.round(-v * 100) : v > 0.05 ? "R" + Math.round(v * 100) : "C") : (+v).toFixed(2)) +
@@ -61,6 +66,8 @@
     const at = (arr) => arr[Math.min(arr.length - 1, Math.floor(f * arr.length))] / 255;
     return Array.isArray(m) ? [at(m), at(m)] : [at(m.L), at(m.R)];
   };
+  // gain reduction (0..1 of 24 dB) of a part's compressor, or "__master" for the limiter, at position f
+  A.grLevel = (st, id, f) => { const g = st && st.gr && st.gr[id]; if (!g || f < 0) return 0; return g.env[Math.min(g.env.length - 1, Math.floor(f * g.env.length))] / 255; };
   A.tickMixer = () => {
     if (A.ui.view !== "mix" || !A.song) return;
     const now = performance.now(); const playing = A.au.playing === "loop" || A.au.playing === "song";
@@ -73,11 +80,14 @@
             [0, 1].forEach((c) => { const d = b.getChannelData(Math.min(c, b.numberOfChannels - 1)); for (let i = i0; i < Math.min(d.length, i0 + 1470); i++) { const a = Math.abs(d[i]); if (a > top[c]) top[c] = a; } });
             const db = top.map((x) => A.gainToDb(x)); v = db.map(frac);
             const o = $("#masterDb"); if (o) { const m = Math.max(db[0], db[1]); o.textContent = (m <= -59 ? "−∞" : m.toFixed(1)) + " dB"; } }
-        } else v = A.partLevel(st, id, f) || v;
+        } else if (A.refSide && A.refSide() === "B") v = [0, 0]; // the reference is playing, not your parts
+        else v = A.partLevel(st, id, f) || v;
       }
       drawMeter(cv, v, [level(id + "L", v[0], now), level(id + "R", v[1], now)]);
     });
+    A.$$("#v-mix [data-grm]").forEach((e) => { const on = playing && !(A.refSide && A.refSide() === "B"); e.style.height = (on ? A.grLevel(st, e.dataset.grm, f) * 100 : 0).toFixed(1) + "%"; });
     if (st !== tickMixer.st) { tickMixer.st = st; // the highest peak of each part in this render
+      const mg = $("#masterGr"), g = st && st.gr && st.gr.__master; if (mg) mg.textContent = g ? "limiter −" + g.max.toFixed(1) + " dB" : "limiter idle";
       A.$$("#v-mix [data-ppk]").forEach((e) => { const m = st && st.meters && st.meters[e.dataset.ppk]; const db = m && !Array.isArray(m) ? m.peak : null;
         e.textContent = peakText(db); e.classList.toggle("hot", db != null && db > -1); }); }
   };
@@ -101,8 +111,10 @@
       }
       if (t.id === "mixMasterStyle") { A.edit(() => { A.song.mix.master = t.value; }); A.renderMixer(); return; }
       if (t.id === "mixLufs") { A.edit(() => { A.song.mix.lufs = +t.value; }); return; }
+      if (t.id === "mixCeil") { A.edit(() => { A.song.mix.ceiling = +t.value; }); return; }
     });
     root.addEventListener("click", (e) => {
+      const q = e.target.closest("[data-meq]"); if (q) { A.openEq(q.dataset.meq); return; }
       const b = e.target.closest("[data-mmute],[data-msolo]"); if (!b) return;
       const id = b.dataset.mmute || b.dataset.msolo; const p = A.song.parts.find((x) => x.id === id);
       A.edit(() => { if (b.dataset.mmute) p.mute = !p.mute; else p.solo = !p.solo; }); A.renderMixer();

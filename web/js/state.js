@@ -60,6 +60,7 @@
     A.store.set("ops.current", A.song.id);
   };
   A.openSong = (s) => {
+    A.ui.songLoop = null;
     A.song = A.normalize(s); A.ui.ctx = "loop"; A.ui.part = s.parts[0] ? s.parts[0].id : null; A.ui.page = 0; A.ui.pat = {}; A.ui.sel.clear();
     undo.length = 0; redo.length = 0; A.stop(); A.au.loopBuf = null; A.au.songBuf = null; A.au.stats = null; A.au.songStats = null;
     A.save(); A.snapshot(true); A.scheduleRender(0); A.emit("opened"); A.onboard("open");

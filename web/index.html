@@ -61,6 +61,19 @@ header.top{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px;padding:
 .mt-clip{display:block;width:10px;height:6px;border-radius:2px;background:var(--raise)}
 .mt-clip.on{background:var(--signal)}
 .mt-nums{display:flex;gap:18px;flex-wrap:wrap}
+.eqpanel{position:fixed;left:50%;top:12vh;transform:translateX(-50%);z-index:31;width:min(860px,calc(100vw - 32px));background:var(--surface);border:1px solid var(--grid);border-radius:14px;padding:12px 14px;display:none;flex-direction:column;gap:10px;box-shadow:0 12px 40px rgba(0,0,0,.5)}
+.eqpanel.on{display:flex}
+#eqCanvas{width:100%;height:260px;display:block;border-radius:8px;cursor:crosshair;touch-action:none}
+.eqon{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--muted)}
+.eqbands{display:flex;flex-direction:column;gap:4px;max-height:34vh;overflow:auto}
+.eqrow{display:grid;grid-template-columns:22px 20px 120px 1fr 1fr 1fr 32px;gap:8px;align-items:center;padding:4px 6px;border:1px solid transparent;border-radius:6px}
+.eqrow.sel{border-color:var(--signal)}
+.eqrow label{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted)}.eqrow input[type=number],.eqrow select{min-width:0;width:100%}
+.eqthumb{display:flex;align-items:center;gap:10px;background:none;border:1px solid var(--line);border-radius:8px;padding:6px;color:var(--ink);text-align:left;cursor:pointer}
+.eqthumb canvas{width:110px;height:40px;border-radius:4px;flex:none}.eqthumb span{font-size:13px}
+.eqthumb.sm{padding:4px;gap:6px}.eqthumb.sm canvas{width:70px;height:26px}.eqthumb.sm span{font:11px "JetBrains Mono",monospace;color:var(--muted)}
+@media(max-width:600px){.eqpanel{top:8px}.eqrow{grid-template-columns:18px 18px 1fr 1fr 28px}.eqrow label:nth-of-type(n+2){grid-column:span 2}#eqCanvas{height:200px}}
+.mt-ref{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:10px}.mt-ref .ab{margin-left:0}.mt-ref #refRemove{margin-left:auto}.refname{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
 .mt-seg{display:flex;gap:4px;margin-left:8px}.sfxview{position:absolute;top:6px;right:6px}.sfxview .chip{min-height:26px;padding:3px 6px;font-size:10px;background:var(--surface)}.mt-seg .chip.on{background:var(--ink);color:var(--ground)}
 .mt-scope{display:flex;flex-direction:column;gap:4px;width:130px;flex:none}
 .mt-scope canvas{width:130px;flex:1;min-height:0}
@@ -206,9 +219,12 @@ nav.tabs a small{color:var(--dim);margin-left:6px}
 .lname{padding:8px 12px;display:flex;flex-direction:column;justify-content:center;font-size:14px}
 .lname small{font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--muted)}
 .marks{position:relative;height:18px;flex:1 1 100%}
-.marks span{position:absolute;top:0;font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--muted);border-left:1px solid var(--grid);padding-left:4px;white-space:nowrap}
+.marks span,.marks .mk{position:absolute;top:0;font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--muted);border:0;border-left:1px solid var(--grid);padding:0 0 0 4px;white-space:nowrap;background:none;cursor:pointer;height:18px}
+.marks .mk:hover{color:var(--ink)}.marks .mk.on{color:var(--signal);border-left-color:var(--signal)}
+#songWave{cursor:pointer}.x.on{color:var(--signal)}
 .songwrap{display:flex;flex-direction:column;flex:1 1 320px;gap:4px}
 .songwrap .wave{flex:none;width:100%}
+.songwrap .marks{flex:none;height:18px}
 /* mixer */
 .mixer{display:flex;gap:12px;align-items:stretch}
 .strips{display:flex;gap:8px;overflow-x:auto;flex:1;padding-bottom:6px}
@@ -220,7 +236,10 @@ nav.tabs a small{color:var(--dim);margin-left:6px}
 .strip output{font-size:13px}
 .fadewrap{display:flex;gap:8px;height:220px;align-items:stretch}
 .meter{width:18px;height:100%}
-.ppk{font-size:11px;color:var(--muted)}.ppk.hot{color:var(--signal)}
+.ppk{font-size:11px;color:var(--muted)}
+.grcol{position:relative;width:5px;height:100%;background:var(--line);border-radius:2px;overflow:hidden}.grcol i{position:absolute;left:0;right:0;top:0;height:0;background:var(--signal)}
+.grwrap{position:relative;flex:1;height:6px;background:var(--line);border-radius:3px;overflow:hidden;align-self:center}.grwrap i{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--signal)}
+.compset{display:flex;flex-direction:column;gap:6px;padding:6px 0 10px 10px;border-left:2px solid var(--line);margin:2px 0 6px}.ppk.hot{color:var(--signal)}
 .pmeter{display:block;height:3px;margin-top:6px;background:var(--line);border-radius:2px;overflow:hidden}.pmeter i{display:block;height:100%;width:0;background:var(--ink)}.pmeter i.hot{background:var(--signal)}
 .fader{writing-mode:vertical-lr;direction:rtl;width:32px!important;height:100%;min-height:0!important}
 /* cues / sfx */
@@ -289,6 +308,7 @@ body.guided{padding-bottom:84px}
     <button class="btn ghost icon" id="undoBtn" aria-label="Undo" title="Undo (Ctrl+Z)"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M6 3 L2 7 L6 11 M2 7 H11 a4.5 4.5 0 0 1 0 9 H8" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
     <button class="btn ghost icon" id="redoBtn" aria-label="Redo" title="Redo (Ctrl+Shift+Z)"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M12 3 L16 7 L12 11 M16 7 H7 a4.5 4.5 0 0 0 0 9 H10" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
     <button class="btn ghost icon" id="histBtn" aria-label="Version history" title="Version history"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 5 V9 L12 11" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
+    <button class="chip" id="clickBtn" aria-pressed="false" title="Metronome: a click on every beat while music plays (K)">CLICK</button>
     <button class="chip" id="midiBtn" aria-pressed="false">MIDI</button>
     <button class="chip" id="metersBtn" aria-pressed="false" title="Spectrum, peak and loudness meters">METERS</button>
   </div>
@@ -424,7 +444,8 @@ body.guided{padding-bottom:84px}
         <div class="opts" id="exOpts"></div>
       </fieldset>
       <div style="display:flex;flex-wrap:wrap;gap:16px" id="exFormats">
-        <label class="lab col">Bit depth<select id="o-bits"><option value="16">16-bit</option><option value="float">32-bit float</option></select></label>
+        <label class="lab col">Bit depth<select id="o-bits"><option value="16">16-bit</option><option value="24">24-bit</option><option value="float">32-bit float</option></select></label>
+        <label class="lab col" title="TPDF dither when reducing to 16 or 24 bits: quiet tails and fades stay clean">Dither<select id="o-dither"><option value="on">On (TPDF)</option><option value="off">Off</option></select></label>
         <label class="lab col">Sample rate<select id="o-rate"><option value="44100">44.1 kHz</option><option value="48000">48 kHz (games, video)</option></select></label>
         <label class="lab col">Sound effects<select id="o-sfxch"><option value="stereo">Stereo</option><option value="mono">Mono (for 3D sound)</option></select></label>
         <label class="lab col">Sound effect names<select id="o-ucs"><option value="simple">Simple (sfx_name)</option><option value="ucs">UCS (for sound libraries)</option></select></label>
@@ -451,6 +472,14 @@ body.guided{padding-bottom:84px}
   <div class="dlg"><div class="mh"><h2 id="modalTitle"></h2><button class="x" id="modalClose" aria-label="Close">✕</button></div><div class="mb" id="modalBody"></div><div class="mf" id="modalFoot"></div></div>
 </div>
 <div class="toast" id="toast" role="status"></div>
+<section class="eqpanel" id="eqPanel" role="dialog" aria-label="Part EQ">
+  <div class="mt-head"><span class="lab" id="eqTitle">EQ</span><label class="eqon"><input type="checkbox" id="eqOn"> On</label>
+    <small class="mono" id="eqReadout" style="color:var(--muted);margin-left:8px"></small><span style="flex:1"></span>
+    <button class="chip" id="eqAdd">+ BAND</button><button class="chip" id="eqReset" title="Remove every band">RESET</button><button class="x" id="eqClose" aria-label="Close EQ">✕</button></div>
+  <canvas id="eqCanvas" tabindex="0" aria-label="EQ curve: drag a numbered point to move a band, double-click to add one, scroll to change its width (Q); arrow keys move the selected band"></canvas>
+  <div class="eqbands" id="eqBands"></div>
+</section>
+
 <section class="meters" id="meters" aria-label="Meters">
   <div class="mt-head"><span class="lab">Meters</span>
     <div class="mt-seg" role="group" aria-label="Analyser view"><button class="chip" data-mview="spectrum">SPECTRUM</button><button class="chip" data-mview="spectrogram">SPECTROGRAM</button></div>
@@ -474,6 +503,7 @@ body.guided{padding-bottom:84px}
   </div>
   <div class="mt-target"><label class="lab" for="mtTargetSel">Target</label><select id="mtTargetSel"></select></div>
   <div class="mt-check" id="mtCheck" aria-live="polite"></div>
+  <div class="mt-ref" id="refBox"></div><input type="file" id="refFile" accept="audio/*,.wav,.flac,.mp3,.ogg,.m4a,.aif,.aiff" style="display:none">
 </section>
 
 <script src="js/util.js"></script>
@@ -482,6 +512,9 @@ body.guided{padding-bottom:84px}
 <script src="js/media.js"></script>
 <script src="js/presets.js"></script>
 <script src="js/meters.js"></script>
+<script src="js/eq.js"></script>
+<script src="js/reference.js"></script>
+<script src="js/metronome.js"></script>
 <script src="js/state.js"></script>
 <script src="js/lane.js"></script>
 <script src="js/midi.js"></script>

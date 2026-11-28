@@ -15,6 +15,17 @@ The same interface and the same engine run in two places:
     loudness target (streaming, Apple Music, ASWG console or handheld games, EBU R128): integrated loudness, true
     peak and mono safety. The Mix tab and the Loop part list have left/right meters for every part, and sound
     effects can be viewed as a spectrogram.
+  - **EQ**: a parametric EQ on every part (up to six bands: high-pass and low-pass at 12 or 24 dB/octave,
+    shelves, bells, notch), drawn over the live spectrum; loops stay seamless.
+  - **Reference track**: load a track you like and switch between it and your mix (key R), matched in loudness.
+  - **Playback**: click the song's waveform or a section name to play from there, or loop one section while you
+    work on it; a metronome (key K) and a one-bar count-in when recording from a MIDI keyboard.
+  - **Dynamics**: the compressor has full settings (threshold, ratio, attack, release, knee, makeup) with a
+    gain-reduction meter, and the master limiter's ceiling is adjustable, with its own gain-reduction meter.
+  - **Markers and tempo**: song WAVs carry their sections as named markers and the tempo (ACID chunk), which
+    DAWs, Wwise and FMOD read on import.
+  - **Bit depth and dither**: 16-bit, 24-bit or 32-bit float, with TPDF dither on by default when reducing to
+    16 or 24 bits.
   - **UCS naming**: pick a Universal Category System category for each sound; files are named
     `CatID_FXName_CreatorID_SourceID`, and WAVs carry BWF (`bext`), `LIST/INFO` and `iXML` metadata, with a
     `metadata.csv` for library tools.
@@ -43,7 +54,7 @@ These warnings appear because the app isn't code-signed with a paid developer ce
 GitHub builds and tests the apps every time you push to `main` (see the **Actions** tab). To publish a release:
 
 1. Go to **Releases › Draft a new release**.
-2. Under **Choose a tag**, type a new version such as `v6.4.1` and pick **Create new tag**.
+2. Under **Choose a tag**, type a new version such as `v6.6.1` and pick **Create new tag**.
 3. Click **Publish release**. About 15 minutes later, the installers are attached to it.
 
 Before each build is published, GitHub tests the engine on its own (render, then export every format and the game engine packs) and the

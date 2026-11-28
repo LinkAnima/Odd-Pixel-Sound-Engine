@@ -2,13 +2,15 @@
 (() => {
   const A = App, $ = A.$, esc = A.esc;
   const KEYS = [
-    ["Everywhere", [["Space", "Play / stop"], ["Ctrl Z", "Undo"], ["Ctrl Shift Z  ·  Ctrl Y", "Redo"], ["1 – 7", "Projects, Loop, Song, Mix, Cues, SFX, Export"], ["?", "This sheet"]]],
+    ["Everywhere", [["Space", "Play / stop"], ["Ctrl Z", "Undo"], ["Ctrl Shift Z  ·  Ctrl Y", "Redo"], ["1 – 7", "Projects, Loop, Song, Mix, Cues, SFX, Export"], ["K", "Metronome on / off"], ["R", "Reference track: switch between your mix (A) and the reference (B)"], ["?", "This sheet"]]],
     ["Piano roll", [["Click", "Add a note (and hear it)"], ["Drag a note", "Move it"], ["Drag its right edge", "Change its length"], ["Drag on empty space", "Select a box of notes"],
       ["Shift / Ctrl click", "Add to the selection"], ["Ctrl A", "Select every note"], ["Ctrl C · X · V", "Copy, cut, paste (at the start of the view)"], ["Ctrl D", "Duplicate the selection after itself"],
       ["Delete", "Delete the selection"], ["← →", "Nudge (Shift: a whole bar)"], ["↑ ↓", "Up / down the scale (Shift: an octave)"], ["Alt click", "Slide on / off (bass lines)"], ["Esc", "Clear the selection"]]],
     ["Drums", [["Click a step", "Soft › accent › off"], ["Drag across steps", "Paint"]]],
     ["Automation lanes", [["Click", "Add a point"], ["Drag", "Move it"], ["Double-click", "Remove it"], ["↑ ↓ · Delete", "Change or remove the selected point"]]],
     ["Mixer", [["Double-click a fader", "Back to 0 dB"]]],
+    ["EQ", [["Drag a numbered point", "Frequency (left / right) and gain (up / down)"], ["Scroll on the graph", "Width (Q) of the selected band"], ["Double-click the graph", "Add a bell band there"],
+      ["← → (Shift: finer)", "Move the selected band"], ["↑ ↓", "Its gain"], ["+ −", "Its width (Q)"], ["1 – 6", "Pick a band"]]],
   ];
   A.showShortcuts = () => A.modal("Keyboard shortcuts", '<div class="keys2">' + KEYS.map(([g, rows]) => '<section><span class="lab">' + g + "</span>" +
     rows.map(([k, d]) => '<div><kbd>' + esc(k) + "</kbd><span>" + esc(d) + "</span></div>").join("") + "</section>").join("") + '</div><p class="lab" style="margin:14px 0 0">On a Mac, Ctrl is Cmd.</p>');

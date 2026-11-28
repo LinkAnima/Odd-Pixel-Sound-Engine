@@ -26,7 +26,7 @@ import scipy.signal, scipy.io.wavfile, scipy.ndimage  # noqa: F401
 threading.stack_size(32 * 1024 * 1024)
 
 APP = "Odd Pixel Sound Engine"
-VERSION = "6.4.0"
+VERSION = "6.6.0"
 FROZEN = getattr(sys, "frozen", False)
 BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WEB = os.path.join(BASE, "web")
@@ -637,6 +637,13 @@ def selftest():
     delete_preset("selftestp")
     assert not any(x["id"] == "selftestp" for x in list_presets()["presets"])
     say("presets ok: saved with its recording, listed, deleted")
+    eqsong = json.loads(json.dumps(song))
+    eqsong["parts"][0]["eq"] = {"on": True, "bands": [{"type": "hp", "f": 200, "slope": 24}, {"type": "peak", "f": 3000, "g": 6, "q": 1}]}
+    a, _ = engine_call("render", [json.dumps(song), "loop"])
+    b2, _ = engine_call("render", [json.dumps(eqsong), "loop"])
+    pid0 = song["parts"][0]["id"]
+    assert b2["stats"]["seam_ok"] and a["stats"]["meters"][pid0]["peak"] != b2["stats"]["meters"][pid0]["peak"], "EQ had no effect"
+    say("EQ ok: part peak %s -> %s dB, loop still seamless" % (a["stats"]["meters"][pid0]["peak"], b2["stats"]["meters"][pid0]["peak"]))
     head, _ = engine_call("render", [json.dumps(song), "loop"])
     assert head["kind"] == "audio" and head["n"] > 0, head
     say("render ok: %d samples in %d ms, %s LUFS" % (head["n"], head["stats"]["render_ms"], head["stats"]["lufs"]))
@@ -677,6 +684,29 @@ def selftest():
         sr, x = wavfile.read(io.BytesIO(z.read(next(n for n in names if "/sfx/" in n))))
         assert sr == 48000 and x.ndim == 1, "48 kHz mono sound effect"
     say("48 kHz, mono and loop points ok")
+    # 24-bit with dither, to WAV and to FLAC
+    r = export_to_disk(song, {"loop": True, "bits": 24}, "flac")
+    f = next(os.path.join(d, n) for d, _, ns in os.walk(r["path"]) for n in ns if n.endswith(".flac"))
+    assert soundfile.info(f).subtype == "PCM_24", soundfile.info(f).subtype
+    d24 = engine_call("export", [json.dumps(song), json.dumps({"loop": True, "bits": 24})])[1]
+    with zipfile.ZipFile(io.BytesIO(d24)) as z:
+        w = z.read(next(n for n in z.namelist() if n.count("/") == 1 and n.endswith(".wav")))
+    assert soundfile.info(io.BytesIO(w)).subtype == "PCM_24" and b"smpl" in w, "24-bit loop"
+    say("24-bit (dithered) WAV and FLAC ok")
+    # song sections as named markers, and the tempo, in the song file
+    with open(os.path.join(WEB, "examples.json"), encoding="utf-8") as fh:
+        arr = next(e for e in json.load(fh) if (e.get("song") or {}).get("sections"))
+    arr = dict(arr, id="selftest")
+    with zipfile.ZipFile(io.BytesIO(engine_call("export", [json.dumps(arr), json.dumps({"song": True})])[1])) as z:
+        w = z.read(next(n for n in z.namelist() if n.endswith("_song.wav")))
+    assert b"cue " in w and b"labl" in w and b"acid" in w, "markers and tempo in the song file"
+    assert all(s["name"].encode() in w for s in arr["song"]["sections"]), "section names"
+    # compressor with full settings reports its gain reduction
+    cs = json.loads(json.dumps(song))
+    cs["parts"][0]["fx"] = [{"type": "compress", "amount": 0.5, "params": {"thresh": -30, "ratio": 6, "attack": 3, "release": 100, "knee": 4, "makeup": 4}}]
+    h, _ = engine_call("render", [json.dumps(cs), "loop"])
+    assert h["stats"]["gr"][cs["parts"][0]["id"]]["max"] > 1, h["stats"]["gr"]
+    say("song markers, tempo and compressor gain reduction ok")
     shutil.rmtree(project_dir("selftest"), ignore_errors=True)
     say("selftest passed")
 

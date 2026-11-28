@@ -346,7 +346,7 @@ def clear_cache():
     _CACHE_BYTES[0] = 0
 
 
-MIX_ONLY = {"gain", "pan", "send", "duck", "fx", "mute", "solo", "layer", "name", "auto"}
+MIX_ONLY = {"gain", "pan", "send", "duck", "fx", "eq", "mute", "solo", "layer", "name", "auto"}
 
 
 def _part_key(song, part, bar_pats, total, salt=0):
@@ -464,8 +464,68 @@ def _compose_part(T, K, song, part, bus, bar_pats, total):
             B.play(bar, seq, 1.0, bus=bus)
 
 
-def _mix_settings(part, bus, gains, sends, delays, sc, pans, inserts):
+_GR = {}  # gain reduction captured during a render: {bus: dB array} (compressors), "__master": the limiter
+
+
+def _gr_tap(bus):
+    def tap(env):
+        prev = _GR.get(bus)
+        _GR[bus] = env.copy() if prev is None or len(prev) != len(env) else prev + env
+    return tap
+
+
+def _comp_insert(f, bus):
+    """A part's compressor: the one-knob amount, or full settings in f["params"]
+    (thresh dB, ratio, attack ms, release ms, knee dB, makeup dB)."""
+    p = f.get("params")
+    if isinstance(p, dict):
+        kw = dict(thresh=min(max(float(p.get("thresh", -18)), -60.0), 0.0), ratio=min(max(float(p.get("ratio", 4)), 1.0), 30.0),
+                  attack=min(max(float(p.get("attack", 5)), 0.05), 300.0) / 1000, release=min(max(float(p.get("release", 120)), 5.0), 3000.0) / 1000,
+                  knee=min(max(float(p.get("knee", 6)), 0.0), 24.0), makeup=min(max(float(p.get("makeup", 0)), -12.0), 30.0))
+    else:
+        a = float(f.get("amount", 0.5))
+        kw = dict(thresh=-6 - 24 * a, ratio=2 + 6 * a, makeup=6 * a)
+    return fx.ins(fx.compressor, gr_tap=_gr_tap(bus), **kw)
+
+
+EQ_TYPES = {"hp": "hp", "lowshelf": "lowshelf", "peak": "peak", "highshelf": "highshelf", "lp": "lp", "notch": "notch"}
+
+
+def eq_bands(eq):
+    """A part's parametric EQ ({"on", "bands": [{"type", "f", "g", "q", "on", "slope"}]}) as engine biquads.
+    High- and low-pass bands are 12 dB/octave, or 24 with "slope": 24 (two stages)."""
+    out = []
+    if not isinstance(eq, dict) or eq.get("on") is False:
+        return out
+    for b in eq.get("bands") or []:
+        kind = EQ_TYPES.get(b.get("type"))
+        if not kind or b.get("on") is False:
+            continue
+        f = min(max(float(b.get("f", 1000)), 20.0), 20000.0)
+        g = min(max(float(b.get("g", 0)), -24.0), 24.0) if kind in ("peak", "lowshelf", "highshelf") else 0.0
+        q = min(max(float(b.get("q", 0.707)), 0.1), 18.0)
+        if kind in ("peak", "lowshelf", "highshelf") and abs(g) < 0.05:
+            continue
+        stages = 2 if kind in ("hp", "lp") and int(b.get("slope", 12)) == 24 else 1
+        out += [(kind, f, g, q)] * stages
+    return out
+
+
+def eq_curve(eq_json, n=200):
+    """The EQ's response in dB at n log-spaced points from 20 Hz to 20 kHz (for the EQ editor)."""
+    eq = _loads(eq_json) if isinstance(eq_json, str) else eq_json
+    f = np.geomspace(20, 20000, n)
+    bands = eq_bands(eq)
+    db = 20 * np.log10(np.maximum(np.abs(core.eq_response(bands, f)), 1e-9)) if bands else np.zeros(n)
+    return json.dumps([round(float(x), 2) for x in db])
+
+
+def _mix_settings(part, bus, gains, sends, delays, sc, pans, inserts, bus_eq=None):
     gains[bus] = float(part.get("gain", 0.8))
+    if bus_eq is not None:
+        bands = eq_bands(part.get("eq"))
+        if bands:
+            bus_eq[bus] = bands
     if part.get("pan"):
         pans[bus] = float(part["pan"])
     snd = part.get("send") or {}
@@ -475,7 +535,8 @@ def _mix_settings(part, bus, gains, sends, delays, sc, pans, inserts):
         delays[bus] = (3, 0.35, float(snd["echo"]))
     if part.get("duck"):
         sc[bus] = float(part["duck"])
-    ins = [FX[f["type"]][1](float(f.get("amount", 0.5))) for f in part.get("fx", []) or [] if f.get("type") in FX]
+    ins = [(_comp_insert(f, bus) if f["type"] == "compress" else FX[f["type"]][1](float(f.get("amount", 0.5))))
+           for f in part.get("fx", []) or [] if f.get("type") in FX]
     if ins:
         inserts[bus] = ins
 
@@ -509,7 +570,7 @@ def build(song, mode="loop", only=None, seed_offset=0, use_cache=True):
     seed = int(song.get("seed", 1)) + seed_offset
     T = Track(float(song["bpm"]), total, seed, float(song.get("swing", 0)))
     song_rng = T.rng
-    gains, sends, delays, sc, pans, inserts, bus_of = {}, {}, {}, {}, {}, {}, {}
+    gains, sends, delays, sc, pans, inserts, bus_of, bus_eq = {}, {}, {}, {}, {}, {}, {}, {}
     parts = song["parts"]
     soloing = any(p.get("solo") for p in parts)
     for p in parts:
@@ -540,7 +601,7 @@ def build(song, mode="loop", only=None, seed_offset=0, use_cache=True):
                                  tuple(T.kicks[n_k:]), None))
                 STATS["misses"] += 1
         bus_of[bus] = p
-        _mix_settings(p, bus, gains, sends, delays, sc, pans, inserts)
+        _mix_settings(p, bus, gains, sends, delays, sc, pans, inserts, bus_eq)
         _automation(T, song, mode, p, bus, total, sends)
 
     if mode == "song" and (song.get("song") or {}).get("transitions", True) and plan:
@@ -567,7 +628,7 @@ def build(song, mode="loop", only=None, seed_offset=0, use_cache=True):
         T.section(s["name"], b)
         sections.append([s["name"], b])
         b += int(s["bars"])
-    kw = dict(gains=gains, sends=sends, delays=delays, sc=sc, pans=pans, inserts=inserts,
+    kw = dict(gains=gains, sends=sends, delays=delays, sc=sc, pans=pans, inserts=inserts, bus_eq=bus_eq,
               verb=float((song.get("mix") or {}).get("verb", 2.2)))
     return T, kw, bus_of
 
@@ -607,8 +668,9 @@ def _deliver(L, R, song, style=None, target=None):
         if np.isfinite(lv):
             g = 10 ** ((float(target) - lv) / 20)
             L, R = L * g, R * g
-        if studio.true_peak(L, R) > -1.0:
-            L, R = fx.limiter(L, R, ceiling=-1.3)
+        ceil = min(max(float(mix.get("ceiling", -1.0)), -6.0), -0.1)
+        if studio.true_peak(L, R) > ceil:
+            L, R = fx.limiter(L, R, ceiling=ceil - 0.3, gr_tap=_gr_tap("__master"))
     return L, R
 
 
@@ -637,6 +699,8 @@ def _meters(T, kw, bus_of, scale=1.0, rate=30):
         n = len(L) // hop
         if n == 0:
             continue
+        if (kw.get("bus_eq") or {}).get(bus):  # the meter shows the part after its EQ
+            L, R = core.circ_eq(L, kw["bus_eq"][bus]), core.circ_eq(R, kw["bus_eq"][bus])
         m = {}
         top = 1e-9
         for ch, x in (("L", L), ("R", R)):
@@ -649,6 +713,22 @@ def _meters(T, kw, bus_of, scale=1.0, rate=30):
     return out
 
 
+def _gr_meters(bus_of, rate=30):
+    """Gain reduction over time per part with a compressor, and the master limiter's ("__master"):
+    {id: {"env": [0..255 = 0..24 dB, the most in each 1/30 s], "max": dB}}"""
+    hop = int(SR / rate)
+    out = {}
+    for bus, env in _GR.items():
+        key = "__master" if bus == "__master" else (bus_of.get(bus) or {}).get("id")
+        n = len(env) // hop
+        if not key or n == 0:
+            continue
+        e = np.asarray(env[:n * hop]).reshape(n, hop).max(1)
+        out[key] = {"env": np.clip(e / 24 * 255, 0, 255).astype(int).tolist(), "max": round(float(e.max()), 1)}
+    _GR.clear()
+    return out
+
+
 def render(song_json, mode="loop"):
     song = _loads(song_json)
     T, kw, bus_of = build(song, mode)
@@ -658,12 +738,14 @@ def render(song_json, mode="loop"):
                 "stats": json.dumps({"lufs": None, "true_peak": None, "seconds": n / SR, "samples": n, "seam_ok": True,
                                      "correlation": 1.0, "empty": True, "meters": {}})}
     dry = sum(T.buses[b][0] * kw["gains"].get(b, 1.0) for b in bus_of)  # what the faders send to the mix
+    _GR.clear()
     L, R = _render_T(T, kw)
     L2, R2 = _deliver(L, R, song)
     scale = float(np.sqrt((L2 ** 2).mean() + 1e-20) / np.sqrt((np.asarray(dry) ** 2).mean() + 1e-20)) \
         if np.ndim(dry) else 1.0
     st = _stats(L2, R2, T.bpm)
     st["meters"] = _meters(T, kw, bus_of, scale)
+    st["gr"] = _gr_meters(bus_of)
     st["meter_rate"] = 30
     st["cache"] = dict(STATS)
     st["sections"] = [[s, b] for s, b in getattr(T, "sections", [])]
@@ -1188,7 +1270,54 @@ def _meta_chunks(meta, n, rate):
     return _chunk("bext", bext), _chunk("LIST", b"INFO" + info), _chunk("iXML", xml.encode("utf-8"))
 
 
-def _wav_bytes(L, R, bits=16, rate=SR, loop=False, mono=False, meta=None):
+def _quantise(y, bits, dither=True):
+    """Float audio to whole-number samples. With dither (the default), TPDF dither of +-1 LSB is added before
+    rounding: it turns the distortion of rounding quiet tails and fades into a constant, inaudibly low hiss.
+    The noise is seeded from the length, so exporting the same thing twice gives identical files."""
+    full = 32767 if bits == 16 else 8388607
+    x = np.asarray(y, np.float64) * full
+    if dither:
+        rng = np.random.default_rng([2501, x.size, bits])
+        x = x + rng.random(x.shape) - rng.random(x.shape)
+    return np.clip(np.round(x), -full - 1, full).astype(np.int16 if bits == 16 else np.int32)
+
+
+def _pcm24_wav(rate, q):
+    """A 24-bit PCM WAV (scipy writes 24-bit samples as 32-bit, so this packs them itself)."""
+    import struct
+    q = q if q.ndim > 1 else q[:, None]
+    ch = q.shape[1]
+    b = np.ascontiguousarray(q.astype("<i4")).view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
+    fmt = struct.pack("<HHIIHH", 1, ch, rate, rate * ch * 3, ch * 3, 24)
+    body = b"fmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", len(b)) + b + (b"\0" if len(b) & 1 else b"")
+    return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WAVE" + body
+
+
+def _marker_chunks(markers, rate):
+    """Named markers ("cue " + LIST/adtl labels): song sections, which DAWs, Wwise and FMOD show on import.
+    markers: [(seconds, name), ...]"""
+    import struct
+    pts = [(int(round(t * rate)), str(nm)) for t, nm in markers]
+    cue = struct.pack("<I", len(pts)) + b"".join(struct.pack("<II4sIII", i + 1, pos, b"data", 0, 0, pos)
+                                                for i, (pos, _) in enumerate(pts))
+    labels = b""
+    for i, (_, nm) in enumerate(pts):
+        t = nm.encode("utf-8")[:120] + b"\0"
+        t += b"\0" * (len(t) & 1)
+        labels += b"labl" + struct.pack("<II", 4 + len(t), i + 1) + t
+    adtl = b"adtl" + labels
+    return b"cue " + struct.pack("<I", len(cue)) + cue + b"LIST" + struct.pack("<I", len(adtl)) + adtl
+
+
+def _acid_chunk(bpm, seconds, loop):
+    """Tempo and length in beats (the ACID chunk most DAWs read on import), 4/4."""
+    import struct
+    beats = int(round(seconds * bpm / 60))
+    flags = 0x04 | (0 if loop else 0x01)  # stretchable; one-shot unless it's a loop
+    return b"acid" + struct.pack("<I", 24) + struct.pack("<IHHfIHHf", flags, 60, 0x8000, 0.0, beats, 4, 4, float(bpm))
+
+
+def _wav_bytes(L, R, bits=16, rate=SR, loop=False, mono=False, meta=None, dither=True, markers=None, bpm=None):
     import struct
     from scipy.io import wavfile
     L, R = _resample(np.asarray(L, float), rate, loop), _resample(np.asarray(R, float), rate, loop)
@@ -1196,10 +1325,13 @@ def _wav_bytes(L, R, bits=16, rate=SR, loop=False, mono=False, meta=None):
     b = io.BytesIO()
     if bits == "float":
         wavfile.write(b, rate, y.astype(np.float32))
+        raw = b.getvalue()
+    elif int(bits) == 24:
+        raw = _pcm24_wav(rate, _quantise(y, 24, dither))
     else:
-        wavfile.write(b, rate, (np.clip(y, -1, 1) * 32767).astype(np.int16))
-    raw = b.getvalue()
-    if meta is None and not loop:
+        wavfile.write(b, rate, _quantise(y, 16, dither))
+        raw = b.getvalue()
+    if meta is None and not loop and not markers and not bpm:
         return raw
     chunks, i = [], 12  # re-assemble: fmt (and fact), bext, data, LIST, iXML, smpl
     while i + 8 <= len(raw):
@@ -1212,6 +1344,10 @@ def _wav_bytes(L, R, bits=16, rate=SR, loop=False, mono=False, meta=None):
         out += bext + b"".join(c for cid, c in chunks if cid == b"data") + info + ixml
     else:
         out += b"".join(c for cid, c in chunks if cid == b"data")
+    if bpm:
+        out += _acid_chunk(float(bpm), len(y) / rate, loop)
+    if markers:
+        out += _marker_chunks(markers, rate)
     if loop:
         out += _smpl_chunk(len(y), rate)
     return b"RIFF" + struct.pack("<I", 4 + len(out)) + b"WAVE" + out
@@ -1261,13 +1397,15 @@ def _album(L, R, song, fade_bars=8):
 
 def export(song_json, options_json):
     """options: {"loop", "song", "long", "album", "layers", "stems", "midi", "godot", "cues", "sfx",
-    "bits": 16|"float", "rate": 44100|48000, "mono_sfx": bool} -> zip bytes.
+    "bits": 16|24|"float", "dither": bool (default on), "rate": 44100|48000, "mono_sfx": bool} -> zip bytes.
     Loops (the loop, long loop, and the loop's layers and stems) carry their loop points in a WAV 'smpl' chunk.
     A sound with a variation set ("set": n > 1) exports n files, name_01 .. name_nn."""
     import studio
     song = _loads(song_json)
     opt = _loads(options_json)
     bits = opt.get("bits", 16)
+    bits = "float" if bits == "float" else (24 if str(bits) == "24" else 16)
+    dither = opt.get("dither", True) is not False
     rate = 48000 if int(opt.get("rate", SR) or SR) == 48000 else SR
     mono_sfx = bool(opt.get("mono_sfx"))
 
@@ -1282,8 +1420,8 @@ def export(song_json, options_json):
         return dict(base_meta, title=title, description=f'{song.get("name", "")}: {what}, {song.get("bpm")} BPM'
                     + (f", key {key}" if key else ""), keywords=f"music {what.lower()} game", **(stats or {}))
 
-    def wav(L, R, loop=False, mono=False, meta=None):
-        return _wav_bytes(L, R, bits, rate, loop, mono, meta)
+    def wav(L, R, loop=False, mono=False, meta=None, markers=None, music=True):
+        return _wav_bytes(L, R, bits, rate, loop, mono, meta, dither, markers, float(song["bpm"]) if music else None)
 
     name = _slug(song.get("name", "track"))
     zb = io.BytesIO()
@@ -1318,10 +1456,11 @@ def export(song_json, options_json):
         L, R = _render_T(T, kw)
         scale = core.LAST_SCALE
         mL, mR = _deliver(L, R, song)
+        marks = [(b * 240 / float(song["bpm"]), s) for s, b in getattr(T, "sections", [])] if mode == "song" else None
         if (mode == "loop" and opt.get("loop")) or mode == "song":
             report[tag] = _stats(mL, mR, T.bpm)
             z.writestr(f"{name}/{tag}.wav", wav(mL, mR, loop=mode == "loop", meta=music_meta(
-                tag, "Loop" if mode == "loop" else "Song", {k: report[tag].get(k) for k in ("lufs", "true_peak")})))
+                tag, "Loop" if mode == "loop" else "Song", {k: report[tag].get(k) for k in ("lufs", "true_peak")}), markers=marks))
         gain = 1.0
         if np.abs(L).max() > 0:
             gain = float(np.sqrt((mL ** 2).mean() + 1e-20) / np.sqrt((L ** 2).mean() + 1e-20))
@@ -1337,14 +1476,14 @@ def export(song_json, options_json):
                     a, b = _render_T(T, kw, solo=groups[layer], stem_scale=scale)
                     f = f"{tag}__layer_{layer}.wav"
                     z.writestr(f"{name}/layers/{f}", wav(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), loop=mode == "loop",
-                                                         meta=music_meta(f[:-4], "Layer " + layer)))
+                                                         meta=music_meta(f[:-4], "Layer " + layer), markers=marks))
                     layer_files[layer] = f
         if opt.get("stems"):
             for bus, p in bus_of.items():
                 a, b = _render_T(T, kw, solo={bus}, stem_scale=scale)
                 z.writestr(f"{name}/stems/{tag}__{_slug(p.get('name', bus))}.wav",
                            wav(np.clip(a * gain, -1, 1), np.clip(b * gain, -1, 1), loop=mode == "loop",
-                               meta=music_meta(f"{tag}__{_slug(p.get('name', bus))}", "Stem " + str(p.get("name", bus)))))
+                               meta=music_meta(f"{tag}__{_slug(p.get('name', bus))}", "Stem " + str(p.get("name", bus))), markers=marks))
         if opt.get("midi"):
             old = core.NOTE_LOG
             core.NOTE_LOG = log = []
@@ -1424,7 +1563,7 @@ def export(song_json, options_json):
                             keywords=u.get("keywords") or "", catid=catid, category=u.get("category") or "",
                             subcategory=u.get("subcategory") or "", lufs=lv if np.isfinite(lv) else None,
                             true_peak=_studio.true_peak(r["L"], r["R"]))
-                z.writestr(f"{name}/sfx/{f}", wav(r["L"], r["R"], mono=mono_sfx, meta=meta))
+                z.writestr(f"{name}/sfx/{f}", wav(r["L"], r["R"], mono=mono_sfx, meta=meta, music=False))
                 files.append(f"sfx/{f}")
                 csv_rows.append([f, catid, meta["category"], meta["subcategory"], fx_i, meta["description"],
                                  meta["keywords"], creator, library, round(len(r["L"]) / SR, 3)])
@@ -1610,6 +1749,8 @@ def export_as(song_json, options_json, fmt, encoder):
                 rate, x = wavfile.read(io.BytesIO(data))
             if x.dtype == np.int16:
                 bits, ints = 16, x.astype(np.int32)
+            elif x.dtype == np.int32:  # 24-bit WAV (scipy reads it into the top 24 bits of 32)
+                bits, ints = 24, x >> 8
             else:  # float exports: FLAC has no float, and the lossy formats are fed 24-bit
                 bits, ints = 24, np.clip(np.round(np.asarray(x, np.float64) * 8388607), -8388608, 8388607).astype(np.int32)
             planar = np.ascontiguousarray(ints.T if ints.ndim > 1 else ints[None, :])

@@ -132,8 +132,9 @@ def resonator(x, midi_notes, q=60, mix=0.5):
 # ------------------------------------------------------------------ dynamics
 
 def compressor(L, R, thresh=-18.0, ratio=4.0, attack=0.005, release=0.12, knee=6.0, makeup=0.0, key=None,
-               link=True, mode="peak", mix=1.0, block=32):
-    """Feed-forward compressor, loop-safe. key: optional (keyL, keyR) or mono array to sidechain from."""
+               link=True, mode="peak", mix=1.0, block=32, gr_tap=None):
+    """Feed-forward compressor, loop-safe. key: optional (keyL, keyR) or mono array to sidechain from.
+    gr_tap: optional fn(gain_reduction_db) called with the per-sample gain reduction (positive dB, before makeup)."""
     n = len(L)
     if key is None:
         kL, kR = L, R
@@ -153,7 +154,10 @@ def compressor(L, R, thresh=-18.0, ratio=4.0, attack=0.005, release=0.12, knee=6
                       np.where(over >= knee / 2, over * (1 - 1 / ratio),
                                (1 - 1 / ratio) * (over + knee / 2) ** 2 / (2 * max(knee, 1e-6))))
         g = onepole_env(gr, attack, release, block)[pre:]
-        out.append(undb(-_upsample_env(g, block, n) + makeup))
+        env = _upsample_env(g, block, n)
+        if gr_tap is not None and i == 0:
+            gr_tap(env)
+        out.append(undb(-env + makeup))
     gL = out[0]
     gR = out[0] if link else out[1]
     return L * (1 - mix) + L * gL * mix, R * (1 - mix) + R * gR * mix
@@ -177,7 +181,7 @@ def multiband(L, R, xovers=(150, 2500), settings=((-20, 3, 0.02, 0.2), (-18, 2.5
     return oL, oR
 
 
-def limiter(L, R, ceiling=-0.8, lookahead=0.004, release=0.06, oversample=True):
+def limiter(L, R, ceiling=-0.8, lookahead=0.004, release=0.06, oversample=True, gr_tap=None):
     """Brickwall look-ahead limiter (circular). oversample=True estimates inter-sample (true) peaks."""
     n = len(L)
     lin = undb(ceiling)
@@ -198,6 +202,8 @@ def limiter(L, R, ceiling=-0.8, lookahead=0.004, release=0.06, oversample=True):
     gb2 = np.concatenate([gb[len(gb) - pre:], gb])
     sm = -onepole_env(-gb2, 1e-5, release, block)[pre:]
     gs = np.minimum(_upsample_env(sm, block, n), g) if len(sm) else g
+    if gr_tap is not None:
+        gr_tap(-db(np.maximum(gs, 1e-6)))
     return np.clip(L * gs, -lin, lin), np.clip(R * gs, -lin, lin)
 
 

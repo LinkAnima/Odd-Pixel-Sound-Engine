@@ -62,8 +62,8 @@
     $("#midiBtn").addEventListener("click", async () => {
       if (!A.midiIn.on) { await A.enableMidi(); }
       else { A.midiIn.rec = !A.midiIn.rec; A.midiIn.held = {};
-        if (A.midiIn.rec) { const p = A.part(); A.toast(p && (p.kind === "notes" || p.kind === "line") ? "Recording into “" + p.name + "” while the loop plays. Each take adds notes; undo removes them." : "Select an instrument or bass-line part to record into.", 5000);
-          if (A.au.playing !== "loop") A.playContext(); } }
+        if (A.midiIn.rec) { const p = A.part(); A.toast(p && (p.kind === "notes" || p.kind === "line") ? "Recording into “" + p.name + "” while the loop plays" + (A.au.playing === "loop" ? "" : ", after a one-bar count-in") + ". Each take adds notes; undo removes them." : "Select an instrument or bass-line part to record into.", 5000);
+          if (A.au.playing !== "loop") { if (A.ui.view === "studio" && !A.cue()) { A.stop(); A.countIn(); } else A.playContext(); } } }
       renderHeader();
     });
   }
@@ -73,7 +73,7 @@
     if (!A.song) return; A.ctx().resume();
     const p = A.au.playing;
     if (p && p !== "example") { A.stop(); renderHeader(); A.emit("playstate"); return; }
-    if (A.ui.view === "song") { if (A.au.songBuf && !A.au.songStale) A.play("song", A.au.songBuf, true); else await A.renderSongAudio(true); renderHeader(); return; }
+    if (A.ui.view === "song") { await A.songPlay(); renderHeader(); return; }
     if (A.ui.view === "sfx") { const s = A.$("#sfxList .part.sel"); if (s) A.playSfx(s.dataset.sfx); return; }
     if (A.ui.view === "cues") { A.toast("Press Play on a cue, or Edit notes to work on one."); return; }
     if (!A.engineReady) { A.toast("The engine is still loading."); return; }
@@ -95,6 +95,8 @@
     if (mod && k.toLowerCase() === "y") { e.preventDefault(); A.redo(); A.renderView(); return; }
     if (k === " " && !mod) { if (e.target.closest && e.target.closest(".lanebox")) return; e.preventDefault(); A.playContext(); return; }
     if (k === "?") { e.preventDefault(); A.showShortcuts(); return; }
+    if ((k === "k" || k === "K") && !mod && !e.altKey) { e.preventDefault(); A.toggleClick(); return; }
+    if ((k === "r" || k === "R") && !mod && !e.altKey && A.toggleRef && A.toggleRef()) { e.preventDefault(); return; }
     if (!mod && !e.altKey && /^[1-7]$/.test(k)) { const v = VIEWS[+k - 1]; if (v === "projects" || A.song) { e.preventDefault(); A.go(v); } return; }
     if (A.ui.view === "studio" && A.studioKey(e)) e.preventDefault();
   }
@@ -116,7 +118,8 @@
           if (local >= 0 && local < 16) { A.$$('#dgrid .cell[data-s="' + local + '"]').forEach((c) => c.classList.add("now")); if (odd) { odd.style.display = "block"; odd.style.gridColumn = String(local + 2); } }
           else if (odd) odd.style.display = "none"; }
         A.drawWave($("#loopWave"), A.au.buf, f);
-        if (looping) A.$$("#partList [data-pm]").forEach((e) => { const v = A.partLevel(A.au.stats, e.dataset.pm, f) || [0, 0], m = Math.max(v[0], v[1]);
+        if (looping) A.$$("#insp [data-gr]").forEach((e) => { e.style.width = (A.grLevel(A.au.stats, e.dataset.gr, f) * 100).toFixed(1) + "%"; });
+        if (looping) A.$$("#partList [data-pm]").forEach((e) => { const v = (A.refSide && A.refSide() === "B" ? null : A.partLevel(A.au.stats, e.dataset.pm, f)) || [0, 0], m = Math.max(v[0], v[1]);
           e.style.width = (m * 100).toFixed(1) + "%"; e.classList.toggle("hot", m > 54 / 60); });
       } else if (lastStep !== -1) { lastStep = -1; const ph = $("#ph"); if (ph) ph.style.display = "none"; A.$$("#dgrid .cell.now").forEach((c) => c.classList.remove("now")); const odd = $("#odd"); if (odd) odd.style.display = "none";
         A.drawWave($("#loopWave"), A.cue() ? (A.au.cueFor === A.ui.ctx ? A.au.cueBuf : null) : A.au.loopBuf, -1);
@@ -142,7 +145,7 @@
       A.projects = A.store.get("ops.projects", {}); Object.values(A.projects).forEach(A.normalize); current = A.store.get("ops.current", null);
     }
     fillRoots(); bindHeader();
-    A.bindProjects(); A.bindStudio(); A.bindSong(); A.bindMixer(); A.bindCues(); A.bindSfx(); A.bindExport(); A.bindHelp(); A.bindMeters();
+    A.bindProjects(); A.bindStudio(); A.bindSong(); A.bindMixer(); A.bindCues(); A.bindSfx(); A.bindExport(); A.bindHelp(); A.bindMeters(); A.bindEq(); A.bindReference(); A.bindMetronome();
     document.addEventListener("keydown", onKey);
     document.addEventListener("click", (e) => {
       const mb = e.target.closest("[data-menu]");

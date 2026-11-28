@@ -39,6 +39,8 @@
     return nodes;
   }
 
+  // the mix's spectrum right now (dB per FFT bin, and the bin width in Hz), for the EQ editor's backdrop
+  A.masterSpectrum = () => { if (!A.au.playing) return null; const n = build(); n.spec.getFloatFrequencyData(n.fbuf); return [n.fbuf, A.ctx().sampleRate / n.spec.fftSize]; };
   const db = (v) => (v > 0 ? 20 * Math.log10(v) : -Infinity);
   const fmt = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d) : "–∞");
   const lufsOf = (e) => (e > 0 ? -0.691 + 10 * Math.log10(e) : -Infinity);
