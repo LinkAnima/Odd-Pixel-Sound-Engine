@@ -765,8 +765,9 @@ def _automation(T, song, mode, part, bus, total, sends):
         T.automate(bus, kind, pts, curve)
 
 
-def build(song, mode="loop", only=None, seed_offset=0, use_cache=True):
-    """Compose the song into a Track. Returns (T, render_kwargs, part_of_bus)."""
+def build(song, mode="loop", only=None, seed_offset=0, use_cache=True, include_muted=False):
+    """Compose the song into a Track. Returns (T, render_kwargs, part_of_bus).
+    include_muted: muted (and un-soloed) parts are composed too, listed in T.muted for the mix to leave out."""
     loop_bars = int(song["bars"])
     plan = (song.get("song") or {}).get("sections") if mode == "song" else None
     total = sum(int(s["bars"]) for s in plan) if plan else loop_bars
@@ -777,12 +778,15 @@ def build(song, mode="loop", only=None, seed_offset=0, use_cache=True):
     gains, sends, delays, sc, pans, inserts, bus_of, bus_eq = {}, {}, {}, {}, {}, {}, {}, {}
     parts = song["parts"]
     soloing = any(p.get("solo") for p in parts)
+    T.muted = set()
     for p in parts:
-        if p.get("mute") or (soloing and not p.get("solo")):
+        silent = bool(p.get("mute") or (soloing and not p.get("solo")))
+        if silent and not include_muted:
             continue
         if only is not None and p["id"] not in only:
             continue
         bus = f"p_{p['id']}"
+        n_k0 = len(T.kicks)
         bar_pats = _bar_patterns(song, mode, p, total)
         if not any(bar_pats):
             continue
@@ -804,6 +808,9 @@ def build(song, mode="loop", only=None, seed_offset=0, use_cache=True):
                 _cache_put(key, (T.buses[bus][0].astype(np.float32), T.buses[bus][1].astype(np.float32),
                                  tuple(T.kicks[n_k:]), None))
                 STATS["misses"] += 1
+        if silent:  # composed only for its share (instant unmute): no kicks for the others to duck under
+            T.muted.add(bus)
+            del T.kicks[n_k0:]
         bus_of[bus] = p
         _mix_settings(p, bus, gains, sends, delays, sc, pans, inserts, bus_eq)
         _automation(T, song, mode, p, bus, total, sends)
@@ -933,17 +940,63 @@ def _gr_meters(bus_of, rate=30):
     return out
 
 
-def render(song_json, mode="loop"):
+def _part_shares(shares, final, bus_of, silent=(), max_values=24_000_000):
+    """Each part's share of the delivered mix, for muting and soloing instantly while the loop plays, until the
+    exact render arrives a moment later: its dry signal (and, as one more share "__fx", the echo and reverb of the
+    parts that are playing), times the master's gain at that moment. Parts that are muted (silent) weren't in
+    this mix, so the master's moment-to-moment gain says nothing about them: they get its overall gain.
+    Returns (ids, int16 array: share by share, L then R) or None."""
+    pre = shares.get("__sum")
+    keys = [b for b in shares if b in bus_of]
+    if pre is None or not keys:
+        return None
+    n = len(final[0])
+    if (len(keys) + 1) * n * 2 > max_values:
+        return None
+    w = int(0.02 * SR)
+
+    def smooth(a):  # 20 ms moving average (circular)
+        c = np.concatenate([[0.0], np.cumsum(np.concatenate([a[-w // 2:], a, a[:w - w // 2]]))])
+        return (c[w:] - c[:-w])[:n] / w
+    G, g0 = [], []
+    for c in (0, 1):
+        r_pre, r_fin = np.sqrt((pre[c] ** 2).mean()) + 1e-9, np.sqrt((final[c] ** 2).mean()) + 1e-9
+        g = r_fin / r_pre  # the overall gain from this mix to the delivered one
+        ep, ef = smooth(np.abs(pre[c])), smooth(np.abs(final[c]))
+        gt = ef / np.maximum(ep, 0.05 * r_pre)  # (where the mix is near silent, the ratio means nothing)
+        G.append(smooth(np.clip(gt, g / 4, g * 4)))  # and no fast wobble: that is heard as hiss
+        g0.append(g)
+    playing = [b for b in keys if b not in silent]
+    fx_ = [pre[c] - sum(shares[b][c] for b in playing) for c in (0, 1)]
+    out = np.empty((len(keys) + 1) * 2 * n, np.int16)
+    for i, (b, sh) in enumerate([(b, shares[b]) for b in keys] + [("__fx", fx_)]):
+        for c in (0, 1):
+            gain = g0[c] if b in silent else G[c]
+            out[(2 * i + c) * n:(2 * i + c + 1) * n] = np.clip(sh[c] * gain * 32767, -32767, 32767)
+    return [bus_of[b]["id"] for b in keys] + ["__fx"], out
+
+
+def render(song_json, mode="loop", parts=False):
+    """parts=True (loop mode): also each part's share of the mix (P), so muting and soloing can be instant."""
     song = _loads(song_json)
-    T, kw, bus_of = build(song, mode)
-    if not T.buses:
+    want_parts = bool(parts) and str(parts) not in ("0", "false", "False") and mode == "loop"
+    T, kw, bus_of = build(song, mode, include_muted=want_parts)
+    if not T.buses or not (set(T.buses) - T.muted):
         n = T.n
         return {"L": np.zeros(n, np.float32), "R": np.zeros(n, np.float32),
                 "stats": json.dumps({"lufs": None, "true_peak": None, "seconds": n / SR, "samples": n, "seam_ok": True,
                                      "correlation": 1.0, "empty": True, "meters": {}})}
     dry = sum(T.buses[b][0] * kw["gains"].get(b, 1.0) for b in bus_of)  # what the faders send to the mix
     _GR.clear()
-    L, R = _render_T(T, kw)
+    core.PART_TAP = {} if want_parts else None
+    old_mute = core.MUTE
+    core.MUTE = set(T.muted)
+    try:
+        L, R = _render_T(T, kw)
+        shares = core.PART_TAP
+    finally:
+        core.PART_TAP = None
+        core.MUTE = old_mute
     L2, R2 = _deliver(L, R, song)
     scale = float(np.sqrt((L2 ** 2).mean() + 1e-20) / np.sqrt((np.asarray(dry) ** 2).mean() + 1e-20)) \
         if np.ndim(dry) else 1.0
@@ -951,9 +1004,15 @@ def render(song_json, mode="loop"):
     st["meters"] = _meters(T, kw, bus_of, scale)
     st["gr"] = _gr_meters(bus_of)
     st["meter_rate"] = 30
+    out = {"L": L2.astype(np.float32), "R": R2.astype(np.float32)}
+    if want_parts and shares:
+        got = _part_shares(shares, (L2, R2), bus_of, T.muted)
+        if got:
+            st["part_ids"], out["P"] = got[0], got[1]
     st["cache"] = dict(STATS)
     st["sections"] = [[s, b] for s, b in getattr(T, "sections", [])]
-    return {"L": L2.astype(np.float32), "R": R2.astype(np.float32), "stats": json.dumps(st)}
+    out["stats"] = json.dumps(st)
+    return out
 
 
 # ------------------------------------------------------------------ audition (instant preview of one note / hit)

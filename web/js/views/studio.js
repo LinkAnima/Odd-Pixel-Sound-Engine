@@ -511,7 +511,7 @@
     root.addEventListener("click", async (e) => {
       const t = e.target;
       const ms = t.closest("[data-mute],[data-solo]");
-      if (ms) { e.stopPropagation(); const id = ms.dataset.mute || ms.dataset.solo; A.edit(() => { const q = A.ctxParts().find((x) => x.id === id); if (ms.dataset.mute) q.mute = !q.mute; else q.solo = !q.solo; }); A.renderStudio(); return; }
+      if (ms) { e.stopPropagation(); const id = ms.dataset.mute || ms.dataset.solo; A.edit(() => { const q = A.ctxParts().find((x) => x.id === id); if (ms.dataset.mute) q.mute = !q.mute; else q.solo = !q.solo; }); A.mixChanged(); A.renderStudio(); return; }
       const pt = t.closest("[data-part]"); if (pt) { A.ui.part = pt.dataset.part; A.ui.page = 0; A.ui.sel.clear(); A.renderStudio(); return; }
       if (t.closest("[data-menu]")) return;
       const ad = t.closest("[data-add]"); if (ad) { $("#addPartPop").classList.remove("on"); if (ad.dataset.add === "midi") $("#midiFile").click(); else if (ad.dataset.add === "audio") addAudioPart(); else if (ad.dataset.add === "preset") { const np = await A.usePartPreset(); if (np) { A.ui.part = np.id; A.ui.page = 0; A.renderStudio(); } } else addPart(ad.dataset.add); return; }

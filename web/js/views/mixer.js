@@ -117,7 +117,7 @@
       const q = e.target.closest("[data-meq]"); if (q) { A.openEq(q.dataset.meq); return; }
       const b = e.target.closest("[data-mmute],[data-msolo]"); if (!b) return;
       const id = b.dataset.mmute || b.dataset.msolo; const p = A.song.parts.find((x) => x.id === id);
-      A.edit(() => { if (b.dataset.mmute) p.mute = !p.mute; else p.solo = !p.solo; }); A.renderMixer();
+      A.edit(() => { if (b.dataset.mmute) p.mute = !p.mute; else p.solo = !p.solo; }); A.mixChanged(); A.renderMixer();
     });
     root.addEventListener("dblclick", (e) => {   // double-click a fader to reset it to 0 dB
       const t = e.target.closest("[data-fader]"); if (!t) return; const p = A.song.parts.find((x) => x.id === t.dataset.fader);

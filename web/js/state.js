@@ -122,6 +122,45 @@
   A.renderBusy = () => pending || rendering;
   // resolves after the render that reflects every edit so far
   A.whenRendered = () => (A.renderBusy() ? new Promise((res) => { const f = () => { if (!A.renderBusy()) { A.off("rendered", f); A.off("renderFailed", f); res(); } }; A.on("rendered", f); A.on("renderFailed", f); }) : Promise.resolve());
+  // Mute / solo while the loop plays: hear it at once. The parts' shares of the last render are mixed here for an
+  // instant preview (close, not exact: echo and reverb stay as they were), and the exact render follows at once
+  // and takes over at the same point in the loop instead of waiting for the loop's end.
+  let nowSwap = false;
+  // K-weighted energy (BS.1770's filters: a +4 dB shelf at 1.5 kHz and a 38 Hz high-pass), both channels
+  function biq(kind, f, gdb, q, sr) {
+    const Av = Math.pow(10, gdb / 40), w = (2 * Math.PI * f) / sr, c = Math.cos(w), sn = Math.sin(w), al = sn / (2 * q); let b, a;
+    if (kind === "hs") { const sq = 2 * Math.sqrt(Av) * al; b = [Av * ((Av + 1) + (Av - 1) * c + sq), -2 * Av * ((Av - 1) + (Av + 1) * c), Av * ((Av + 1) + (Av - 1) * c - sq)]; a = [(Av + 1) - (Av - 1) * c + sq, 2 * ((Av - 1) - (Av + 1) * c), (Av + 1) - (Av - 1) * c - sq]; }
+    else { b = [(1 + c) / 2, -(1 + c), (1 + c) / 2]; a = [1 + al, -2 * c, 1 - al]; }
+    return [b[0] / a[0], b[1] / a[0], b[2] / a[0], a[1] / a[0], a[2] / a[0]];
+  }
+  function kEnergy(ab) {
+    const sr = ab.sampleRate, F = [biq("hs", 1500, 4, 0.7071, sr), biq("hp", 38, 0, 0.5, sr)]; let e = 0;
+    for (let c = 0; c < ab.numberOfChannels; c++) {
+      let x = ab.getChannelData(c);
+      for (const [b0, b1, b2, a1, a2] of F) { const y = new Float32Array(x.length); let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        for (let k = 0; k < x.length; k++) { const v = x[k], o = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = v; y2 = y1; y1 = o; y[k] = o; } x = y; }
+      for (let k = 0; k < x.length; k++) e += x[k] * x[k];
+    }
+    return e;
+  }
+  A.mixChanged = () => {
+    if (A.au.playing !== "loop" || A.cue()) { A.scheduleRender(0); return; }
+    nowSwap = true;
+    const buf = A.au.buf, sh = buf && buf._parts;
+    if (sh) {
+      const parts = A.song.parts, soloing = parts.some((p) => p.solo), on = (id) => { const p = parts.find((x) => x.id === id); return p && !p.mute && (!soloing || p.solo); };
+      const keep = sh.ids.map((id, i) => [id, i]).filter(([id]) => (id === "__fx" ? !soloing && parts.some((p) => on(p.id)) : on(id)));
+      const n = sh.n, out = A.ctx().createBuffer(2, n, buf.sampleRate);
+      for (let c = 0; c < 2; c++) { const o = out.getChannelData(c), P = sh.P; for (const [, i] of keep) { const base = (2 * i + c) * n; for (let k = 0; k < n; k++) o[k] += P[base + k]; } }
+      // the same loudness as the mix (renders are levelled to the loudness target): matched with the K-weighting
+      // loudness meters use, not plain RMS, so a mid-range part (choir, bells) isn't judged against the bass
+      const eo = kEnergy(out), em = buf._kE || (buf._kE = kEnergy(buf));
+      const g = eo > 0 ? Math.min(Math.sqrt(em / eo), 64 / 32767) : 0; // (a quiet part soloed can need +30 dB)
+      for (let c = 0; c < 2; c++) { const o = out.getChannelData(c); for (let k = 0; k < n; k++) o[k] *= g; }
+      out._parts = sh; out._preview = true; A.swapLoopNow(out, 0.08); // a quick fade: still near-instant, but no click
+    }
+    A.scheduleRender(0);
+  };
   A.renderNow = async () => {
     clearTimeout(timer); pending = false;
     if (!A.engineReady || !A.song) return;
@@ -130,10 +169,14 @@
     const cue = A.cue();
     A.status(cue ? "Rendering cue" : "Rendering", true);
     try {
-      const r = cue ? await A.call("render_cue", A.renderSong(), cue.id) : await A.call("render", A.renderSong(), "loop");
+      // while the loop plays, also ask for each part's share of the mix: mute and solo can then be instant
+      const r = cue ? await A.call("render_cue", A.renderSong(), cue.id) : await A.call("render", A.renderSong(), "loop", A.au.playing === "loop");
       const buf = A.toBuffer(r);
+      if (r.P && r.stats.part_ids) buf._parts = { ids: r.stats.part_ids, P: r.P, n: r.L.length };
       if (cue) { A.au.cueBuf = buf; A.au.cueStats = r.stats; A.au.cueFor = cue.id; }
-      else { if (A.au.playing === "loop") A.swapLoop(buf); A.au.loopBuf = buf; A.au.stats = r.stats; }
+      // after a preview, the exact render blends in slowly (0.6 s) so the small difference between them can't be heard
+      else { if (A.au.playing === "loop") { if (nowSwap) A.swapLoopNow(buf, A.au.buf && A.au.buf._preview ? 0.6 : 0.08); else A.swapLoop(buf); } A.au.loopBuf = buf; A.au.stats = r.stats; }
+      if (!again) nowSwap = false;
       A.status("Rendered in " + (r.stats.render_ms / 1000).toFixed(1) + " s");
       rendering = false; if (again) A.renderNow(); else A.emit("rendered", { cue: !!cue });
     } catch (e) { rendering = false; A.status("Render failed"); A.toast(e.message.slice(0, 220), 6000); if (again) A.renderNow(); else A.emit("renderFailed"); }

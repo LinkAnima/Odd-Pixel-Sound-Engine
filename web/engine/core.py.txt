@@ -12,6 +12,7 @@ LAST_SCALE = None
 NOTE_LOG = None  # when a list, records (bus, step, length_steps, midi, velocity)
 # v6 globals
 BIT_DEPTH = 16       # 16 (int16 WAV, as before) or "float" (32-bit float WAV, no quantisation for mastering)
+PART_TAP = None      # a dict to fill with each bus's share of the mix ({bus: (L, R)}, before the master), or None
 RENDER_TAPS = []     # callables tap(track, L, R) run on every final mix just before it is written
 LAST_RENDER = None   # dict describing the last render (bpm, bars, samples, sections, buses, path)
 
@@ -385,7 +386,9 @@ class Track:
         sR = np.zeros(n)
         dL = {}
         for name, (bL, bR) in self.buses.items():
-            g = 0.0 if (name in MUTE or (SOLO is not None and name not in SOLO)) else gains.get(name, 1.0)
+            silent = name in MUTE or (SOLO is not None and name not in SOLO)
+            # (a part tap still wants a silent bus's would-be sound: see PART_TAP)
+            g = 0.0 if silent and (PART_TAP is None or SOLO is not None) else gains.get(name, 1.0)
             bL, bR = bL * g, bR * g
             if name in bus_eq and g:
                 bL, bR = circ_eq(bL, bus_eq[name]), circ_eq(bR, bus_eq[name])
@@ -403,6 +406,17 @@ class Track:
                 if key not in scenv:
                     scenv[key] = self.sidechain(depth, rel)
                 bL, bR = bL * scenv[key], bR * scenv[key]
+            if PART_TAP is not None:  # (a silent bus too: its would-be sound, echo and reverb send)
+                tap = {"dry": (bL, bR)}
+                if name in delays:
+                    tap["echo"] = delays[name]
+                if name in sends:
+                    se = self._send_auto(name) if getattr(self, "_auto", None) else None
+                    sg = sends[name] if se is None else sends[name] * se
+                    tap["send"] = (bL * sg, bR * sg)
+                PART_TAP[name] = tap
+                if silent:
+                    continue
             L += bL
             R += bR
             if name in delays:
@@ -411,12 +425,14 @@ class Track:
                 dL.setdefault(k, [np.zeros(n), np.zeros(n), mix])
                 dL[k][0] += bL
                 dL[k][1] += bR
+
             if name in sends:
                 se = self._send_auto(name) if getattr(self, "_auto", None) else None
                 sg = sends[name] if se is None else sends[name] * se
                 sL += bL * sg
                 sR += bR * sg
-        for (steps, fb), (xl, xr, mix) in dL.items():
+
+        def echo(xl, xr, steps, fb):
             d = int(round(steps * self.step * SR))
             ol, orr = np.zeros(n), np.zeros(n)
             l, r = hp(xl, 300), hp(xr, 300)
@@ -424,10 +440,14 @@ class Track:
                 l, r = np.roll(r, d) * fb, np.roll(l, d) * fb
                 ol += l
                 orr += r
+            return ol, orr
+        for (steps, fb), (xl, xr, mix) in dL.items():
+            ol, orr = echo(xl, xr, steps, fb)
             L += ol * mix
             R += orr * mix
             sL += ol * mix * 0.4
             sR += orr * mix * 0.4
+        irs = []
         if verb:
             m = int(verb * SR)
             t = np.arange(m) / SR
@@ -437,11 +457,36 @@ class Track:
                 p = int(0.02 * SR)
                 full[p:p + m] = ir[: max(0, min(m, n - p))]
                 full /= np.sqrt((full ** 2).sum())
+                irs.append(full[:p + m].copy() if PART_TAP is not None else None)
                 wet = np.fft.irfft(np.fft.rfft(hp(src, 200)) * np.fft.rfft(full), n) * verb_mix
                 if ch == 0:
                     L += wet
                 else:
                     R += wet
+        if PART_TAP is not None:  # the whole mix before its filter and master, and each bus's share of it:
+            PART_TAP["__sum"] = (L.copy(), R.copy())  # its sound, its echo and its own reverb
+            from scipy.signal import fftconvolve
+
+            def circ(x, ir):  # circular convolution with a short IR, at a fast FFT size
+                y = fftconvolve(x, ir)
+                out = y[:n].copy()
+                out[:len(y) - n] += y[n:]
+                return out
+            for name, tap in list(PART_TAP.items()):
+                if not isinstance(tap, dict):
+                    continue
+                pl, pr = tap["dry"][0].copy(), tap["dry"][1].copy()
+                xs = list(tap["send"]) if "send" in tap else None
+                if "echo" in tap:
+                    steps, fb, mix = tap["echo"]
+                    ol, orr = echo(tap["dry"][0], tap["dry"][1], steps, fb)
+                    pl, pr = pl + ol * mix, pr + orr * mix
+                    e = (ol * mix * 0.4, orr * mix * 0.4)
+                    xs = [e[0], e[1]] if xs is None else [xs[0] + e[0], xs[1] + e[1]]
+                if xs is not None and irs and irs[0] is not None:
+                    pl = pl + circ(hp(xs[0], 200), irs[0]) * verb_mix
+                    pr = pr + circ(hp(xs[1], 200), irs[1]) * verb_mix
+                PART_TAP[name] = (pl, pr)
         f = np.fft.rfftfreq(n, 1 / SR)
         mask = 1 / np.sqrt(1 + (hp_hz / np.maximum(f, 1e-3)) ** 4)
         mask = mask * (1 + presence * (f / 3000) ** 2 / (1 + (f / 3000) ** 2))

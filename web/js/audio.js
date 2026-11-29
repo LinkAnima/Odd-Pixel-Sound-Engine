@@ -13,9 +13,10 @@
   let pending = null; // a fresh loop render waiting for the loop's end: { s, buf, when, timer }
   A.playGen = 0;      // goes up on every play / stop: lets delayed starts (count-in) see they were cancelled
   function start(buf, when, offset, loop) {
-    const c = A.ctx(); const s = c.createBufferSource(); s.buffer = buf; s.loop = loop; s.connect(A.appOut());
+    const c = A.ctx(); const s = c.createBufferSource(); s.buffer = buf; s.loop = loop;
+    s._g = c.createGain(); s.connect(s._g); s._g.connect(A.appOut()); // its own level, for crossfades
     s.start(when, (offset || 0) % buf.duration); live.add(s);
-    s.addEventListener("ended", () => { live.delete(s); try { s.disconnect(); } catch (e) {} });
+    s.addEventListener("ended", () => { live.delete(s); try { s.disconnect(); s._g.disconnect(); } catch (e) {} });
     return s;
   }
   function killAll() {
@@ -74,6 +75,21 @@
     src.stop(when);
     pending = { s: start(buf, when, 0, true), buf, when };
     pending.timer = setTimeout(promote, Math.max(0, (when - c.currentTime) * 1000));
+  };
+  // swap in a new loop render right now, at the same point in the loop, with a short crossfade
+  // (mute and solo: you hear the change at once instead of at the loop's end)
+  // fade: seconds of crossfade. Both versions play the same point of the loop, so a straight (linear) crossfade
+  // keeps the level steady through it.
+  A.swapLoopNow = (buf, fade = 0.08) => {
+    if (A.au.playing !== "loop" || !src) return false;
+    const c = A.ctx();
+    if (pending) { const p = pending; clearTimeout(p.timer); pending = null; live.delete(p.s); try { p.s.stop(); p.s.disconnect(); } catch (e) {} }
+    if (t0 > c.currentTime + 0.005) { A.swapLoop(buf); return true; } // not started yet (count-in)
+    const when = c.currentTime + 0.01, d = buf.duration, at = (((A.posSec() + 0.01) % d) + d) % d;
+    const old = src; // (it may itself still be fading in: carry on from wherever its level is)
+    try { const g = old._g.gain, v = g.value; g.cancelScheduledValues(c.currentTime); g.setValueAtTime(v, when); g.linearRampToValueAtTime(0, when + fade); old.stop(when + fade + 0.01); } catch (e) {}
+    src = start(buf, when, at, true); src._g.gain.setValueAtTime(0, when); src._g.gain.linearRampToValueAtTime(1, when + fade);
+    t0 = when; off = at; A.au.buf = buf; return true;
   };
   // 0..1 position in the playing buffer (-1 when stopped)
   A.pos = () => { const p = A.posSec(); return p < 0 ? -1 : p / A.au.buf.duration; };

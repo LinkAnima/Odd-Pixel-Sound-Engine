@@ -26,7 +26,7 @@ import scipy.signal, scipy.io.wavfile, scipy.ndimage  # noqa: F401
 threading.stack_size(32 * 1024 * 1024)
 
 APP = "Odd Pixel Sound Engine"
-VERSION = "7.0.1"
+VERSION = "7.0.6"
 FROZEN = getattr(sys, "frozen", False)
 BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WEB = os.path.join(BASE, "web")
@@ -149,7 +149,11 @@ def engine_call(cmd, args):
         R = np.ascontiguousarray(res["R"], np.float32)
         stats = json.loads(res["stats"])
         stats["render_ms"] = ms
-        return {"kind": "audio", "n": int(L.size), "stats": stats}, L.tobytes() + R.tobytes()
+        head, body = {"kind": "audio", "n": int(L.size), "stats": stats}, L.tobytes() + R.tobytes()
+        if res.get("P") is not None:  # the parts' shares (int16), for instant mute and solo
+            P = np.ascontiguousarray(res["P"], np.int16)
+            head["np"], body = int(P.size), body + P.tobytes()
+        return head, body
     if isinstance(res, (bytes, bytearray)):
         return {"kind": "bytes"}, bytes(res)
     return {"kind": "text", "text": "" if res is None else str(res)}, b""
@@ -764,6 +768,15 @@ def selftest():
     assert b"\xff\x58\x04\x07\x03" in mid, "MIDI time signature"
     assert sorted(WEB_ENGINE.media_used(ms)) == ["loop7", "rec1"], WEB_ENGINE.media_used(ms)
     say("7/8, audio part and recording drum row ok: %.3f s loop" % h["stats"]["seconds"])
+    # each part's share of the mix (instant mute and solo): the mix itself must not change
+    ps = json.loads(json.dumps(song))
+    ps["parts"][1]["mute"] = True
+    a = WEB_ENGINE.render(json.dumps(ps), "loop")
+    b2 = WEB_ENGINE.render(json.dumps(ps), "loop", True)
+    ids = json.loads(b2["stats"])["part_ids"]
+    assert ps["parts"][1]["id"] in ids and "__fx" in ids and len(b2["P"]) == len(ids) * 2 * len(b2["L"]), ids
+    assert float(np.abs(np.asarray(a["L"]) - np.asarray(b2["L"])).max()) < 1e-4, "part shares changed the mix"
+    say("part shares ok: %d shares" % len(ids))
     shutil.rmtree(project_dir("selftest"), ignore_errors=True)
     say("selftest passed")
 

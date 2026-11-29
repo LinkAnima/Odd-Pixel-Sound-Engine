@@ -26,7 +26,8 @@ self.onmessage = async (e) => {
     if (head.kind === "audio") {
       const L = new Float32Array(buf.slice(off, off + head.n * 4));
       const R = new Float32Array(buf.slice(off + head.n * 4, off + head.n * 8));
-      self.postMessage({ id: msg.id, ok: true, kind: "audio", L, R, stats: head.stats }, [L.buffer, R.buffer]);
+      const P = head.np ? new Int16Array(buf.slice(off + head.n * 8, off + head.n * 8 + head.np * 2)) : null;
+      self.postMessage({ id: msg.id, ok: true, kind: "audio", L, R, P, stats: head.stats }, P ? [L.buffer, R.buffer, P.buffer] : [L.buffer, R.buffer]);
     } else if (head.kind === "bytes") {
       const data = new Uint8Array(buf.slice(off));
       self.postMessage({ id: msg.id, ok: true, kind: "bytes", data }, [data.buffer]);

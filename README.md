@@ -58,7 +58,7 @@ These warnings appear because the app isn't code-signed with a paid developer ce
 GitHub builds and tests the apps every time you push to `main` (see the **Actions** tab). To publish a release:
 
 1. Go to **Releases › Draft a new release**.
-2. Under **Choose a tag**, type a new version such as `v7.0.2` and pick **Create new tag**.
+2. Under **Choose a tag**, type a new version such as `v7.0.7` and pick **Create new tag**.
 3. Click **Publish release**. About 15 minutes later, the installers are attached to it.
 
 Before each build is published, GitHub tests the engine on its own (render, then export every format and the game engine packs) and the

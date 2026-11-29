@@ -105,8 +105,10 @@ function convert(res) {
   if (typeof res === "string") return { kind: "text", text: res };
   if (res && res.type === "dict") {
     const take = (name) => { const a = res.get(name); const b = a.getBuffer("f32"); const out = b.data.slice(); b.release(); a.destroy(); return out; };
-    const L = take("L"), R = take("R"); const stats = JSON.parse(res.get("stats")); res.destroy();
-    return { kind: "audio", L, R, stats, transfer: [L.buffer, R.buffer] };
+    const L = take("L"), R = take("R"); const stats = JSON.parse(res.get("stats"));
+    let P = null; if (res.has("P")) { const a = res.get("P"), b = a.getBuffer("i16"); P = b.data.slice(); b.release(); a.destroy(); }
+    res.destroy();
+    return { kind: "audio", L, R, P, stats, transfer: P ? [L.buffer, R.buffer, P.buffer] : [L.buffer, R.buffer] };
   }
   if (res && (res.type === "bytes" || res.type === "bytearray")) {
     const b = res.getBuffer("u8"); const data = b.data.slice(); b.release(); res.destroy();
